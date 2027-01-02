@@ -1065,11 +1065,11 @@ class GluMxfp8Epilogue:
         topk = None
         if cutlass.const_expr(self._apply_topk_in_fc1):
             thread_in_warp = tidx % cutlass.Int32(WarpThreadCount)
-            token_in_tile = (
-                work_tile_info.tile_m_idx * cutlass.Int32(self._cta_tile_m)
-                + cutlass.Int32(warp_idx * WarpThreadCount) + thread_in_warp
-            )
-            topk = Float32(real_topk_scores[token_in_tile])
+            row = cutlass.Int32(warp_idx * WarpThreadCount) + thread_in_warp
+            topk = Float32(0.0)
+            if row < work_tile_info.valid_tokens_in_cta_tile:
+                token_in_tile = work_tile_info.tile_m_idx * cutlass.Int32(self._cta_tile_m) + row
+                topk = Float32(real_topk_scores[token_in_tile])
 
         swiglu = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
         if cutlass.const_expr(self._act_func == "swiglu"):

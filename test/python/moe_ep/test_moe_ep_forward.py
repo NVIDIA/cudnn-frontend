@@ -297,6 +297,17 @@ def test_explicit_pool_resolves_each_padding_domain_independently():
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
+@pytest.mark.parametrize("rows, capacity", [(128, 0), (256, 1), (512, 257)])
+def test_nvfp4_training_route_capacity_uses_256_row_tiles(rows, capacity):
+    from cudnn import MoeEp, MoeFormat
+
+    config = _moe_ep_config(**_forward_config(num_experts=2, top_k=1, physical_recv_pool_rows=rows, max_tokens_per_rank=512))
+    with MoeEp(replace(config, data_path=replace(config.data_path, compute_format=MoeFormat.NVFP4))) as op:
+        assert op.training_route_capacity == capacity
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
 def test_small_pool_rejects_only_the_phase_that_cannot_fit_a_block():
     from cudnn import MoeEp
     from cudnn.moe_ep._megamoe_backend.mxfp8._config import Mxfp8KernelConfig
@@ -1692,6 +1703,27 @@ def test_e5m2_operand_format_contract():
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
+def test_blackwell_batch_invariant_forward_descriptors(monkeypatch):
+    from cudnn import MoeFormat
+    from cudnn.moe_ep._config import resolve_moe_ep_config
+    from cudnn.moe_ep._megamoe_backend.mxfp8._compile import prepare_kernel
+    from cudnn.moe_ep._megamoe_backend.mxfp8._config import Mxfp8KernelConfig
+
+    cutlass = pytest.importorskip("cutlass")
+    from cutlass.base_dsl import Arch
+
+    monkeypatch.setattr(cutlass.cutlass_dsl.CuTeDSL._get_dsl(), "get_arch_enum", lambda: Arch.from_string("sm_103a"))
+    for fmt in (MoeFormat.MXFP8, MoeFormat.MXFP8_E5M2):
+        config = _moe_ep_config(**_forward_config(operand_format=fmt, batch_invariant=True, physical_recv_pool_rows=None))
+        resolved = resolve_moe_ep_config(config)
+        for build in (Mxfp8KernelConfig.for_inference, Mxfp8KernelConfig.for_training_forward):
+            cfg = build(resolved, launch_cluster_count=64)
+            plan = prepare_kernel(resolved, cfg, torch.device("cuda:0"), architecture=(10, 3))
+            assert plan.kernel.batch_invariant
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
 def test_batch_invariant_forward_kernel_selection():
     from cudnn import MoeEp, MoeEpTuningConfig
     from cudnn.moe_ep._config import resolve_moe_ep_config
@@ -2489,6 +2521,51 @@ def test_shared_forward_contract(monkeypatch):
             _shared_forward.prepare_shared_forward(equivalent, device)
     explicit = replace(config.public_config, training_forward_tuning=MoeEpTuningConfig(shared_expert_token_back_warps=8))
     assert _training_prepare_signature(replace(config, public_config=explicit)) != _training_prepare_signature(config)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_torch_symmetric_mapping_survives_failed_close(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from cudnn.moe_ep._megamoe_backend._comm import SymmetricSlab, TorchSymmetricMemoryProvider
+
+    runtime = Mock(world_size=2, device=torch.device("cuda"))
+    provider = TorchSymmetricMemoryProvider(runtime, preflight=nullcontext)
+    provider.handle = handle = object()
+    monkeypatch.setattr(provider, "allocate", lambda *args: torch.empty(1, dtype=torch.uint8))
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    barrier = Mock(side_effect=[RuntimeError("barrier failed"), None])
+    monkeypatch.setattr(dist, "barrier", barrier)
+    slab = SymmetricSlab(runtime, 1, provider=provider)
+    slab.allocate_root()
+    with pytest.raises(RuntimeError, match="barrier failed"):
+        slab.close()
+    assert not slab.closed and provider.handle is handle
+    slab.close()
+    assert barrier.call_count == 2 and provider.handle is None
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_torch_symmetric_rendezvous_failure_is_collective(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from cudnn.moe_ep._contracts import _TrainingCollectiveError
+    from cudnn.moe_ep._megamoe_backend._comm import TorchSymmetricMemoryProvider
+
+    symm = pytest.importorskip("torch.distributed._symmetric_memory")
+    monkeypatch.setattr(symm, "get_backend", lambda device: None, raising=False)
+    monkeypatch.setattr(symm, "empty", Mock(), raising=False)
+    monkeypatch.setattr(symm, "rendezvous", Mock(side_effect=RuntimeError("rendezvous failed")), raising=False)
+    provider = TorchSymmetricMemoryProvider(Mock(), preflight=nullcontext)
+    with pytest.raises(_TrainingCollectiveError, match="rendezvous failed"):
+        provider.allocate(1, torch.device("cuda"))
 
 
 @pytest.mark.cpu_only_test

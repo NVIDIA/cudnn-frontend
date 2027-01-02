@@ -25,7 +25,7 @@ from ..._types import (
     MoeEpNativeWeight,
     MoeEpNativeWeightLayout,
 )
-from ..._validation import validate_training_non_aliasing
+from ..._validation import _reject_neg_or_conj, validate_training_non_aliasing
 from ._adapter import Mxfp8Weights
 
 
@@ -172,29 +172,31 @@ def _expect_staging_tensor(
         raise ValueError(f"{name} must have dtype {dtype}, got {tensor.dtype}")
     if tensor.device != device:
         raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+    _reject_neg_or_conj(name, tensor)
     if tensor.data_ptr() % 16:
         raise ValueError(f"{name} must be at least 16-byte aligned")
 
 
-def _expect_scale_staging(
-    name: str,
-    tensor: torch.Tensor,
-    *,
-    experts: int,
-    raw_rows: int,
-    raw_columns: int,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> None:
-    elements = round_up(raw_rows, 128) * round_up(raw_columns, 4)
-    _expect_staging_tensor(
-        name,
-        tensor,
-        shape=(experts, elements),
-        stride=(elements, 1),
-        dtype=dtype,
-        device=device,
-    )
+def _validate_pack_staging(*matrices, forward: bool) -> None:
+    """Check both destinations and all source aliases before packing either weight."""
+    tensors = {}
+    for name, source, payload, scale in matrices:
+        # Sources are logical (E, K, N). Packed E2M1 pairs become contiguous
+        # (E, N, K/2). MXFP8 keeps the logical shape with K-major forward data.
+        experts, k, n = source.logical_shape
+        if source.format._is_mxfp4:
+            shape, stride, dtype = (experts, n, k // 2), (n * (k // 2), k // 2, 1), torch.uint8
+        else:
+            shape, dtype = (experts, k, n), source.data.dtype
+            stride = (k * n, 1, k) if forward else (k * n, n, 1)
+        _expect_staging_tensor(f"out.{name}_payload", payload, shape=shape, stride=stride, dtype=dtype, device=source.device)
+        elements = round_up(n, 128) * round_up(k // 32, 4)
+        _expect_staging_tensor(f"out.{name}_scale", scale, shape=(experts, elements), stride=(elements, 1), dtype=torch.float8_e8m0fnu, device=source.device)
+        tensors[f"weights.{name}.data"] = source.data
+        tensors[f"weights.{name}.scale"] = source.scale
+        tensors[f"out.{name}_payload"] = payload
+        tensors[f"out.{name}_scale"] = scale
+    validate_training_non_aliasing(tensors)
 
 
 def forward_native_to_kernel(weights: MoeEpNativeForwardWeights) -> Mxfp8Weights:
@@ -253,6 +255,8 @@ def _validate_pack_sources(first_name: str, first: BlockScaledTensor, second_nam
             raise TypeError(f"{name} must be an axis-1 MXFP8 or MXFP4 BlockScaledTensor")
         if not value.data.is_contiguous() or not value.scale.is_contiguous():
             raise ValueError(f"{name} data and scale must be contiguous")
+        _reject_neg_or_conj(f"{name}.data", value.data)
+        _reject_neg_or_conj(f"{name}.scale", value.scale)
     if first.format is not second.format:
         kind = "MXFP8" if (first.format._is_mxfp8 and second.format._is_mxfp8) else "weight"
         raise ValueError(f"{first_name} and {second_name} must have the same {kind} operand format")
@@ -281,10 +285,6 @@ def _pack_w4a8(target: torch.Tensor, target_sf: torch.Tensor, weight: BlockScale
         or weight.scale.device != source.device
         or target.shape != (experts, cols, rows)
         or target_sf.numel() != weight.scale.numel()
-        or source.is_neg()
-        or target.is_neg()
-        or weight.scale.is_neg()
-        or target_sf.is_neg()
         or experts > 65535
         or rows // 128 > 65535
         or cols >= 2**31
@@ -388,74 +388,14 @@ def materialize_forward(
         raise ValueError("forward source weight shapes are inconsistent")
     if fc2.device != fc1.device:
         raise ValueError("forward source weights must share one device")
-    sf_dtype = torch.float8_e8m0fnu
-    is_mxfp4 = fc1.format._is_mxfp4
-    if is_mxfp4:
-        _expect_staging_tensor(
-            "out.fc1_payload",
-            out.fc1_payload,
-            shape=(experts, gate_up, hidden // 2),
-            stride=(gate_up * (hidden // 2), hidden // 2, 1),
-            dtype=torch.uint8,
-            device=fc1.device,
-        )
-        _expect_staging_tensor(
-            "out.fc2_payload",
-            out.fc2_payload,
-            shape=(experts, hidden, intermediate // 2),
-            stride=(hidden * (intermediate // 2), intermediate // 2, 1),
-            dtype=torch.uint8,
-            device=fc1.device,
-        )
-    else:
-        _expect_staging_tensor(
-            "out.fc1_payload",
-            out.fc1_payload,
-            shape=tuple(fc1.data.shape),
-            stride=(hidden * gate_up, 1, hidden),
-            dtype=fc1.data.dtype,
-            device=fc1.device,
-        )
-        _expect_staging_tensor(
-            "out.fc2_payload",
-            out.fc2_payload,
-            shape=tuple(fc2.data.shape),
-            stride=(intermediate * hidden, 1, intermediate),
-            dtype=fc2.data.dtype,
-            device=fc1.device,
-        )
     if hidden % 128 or intermediate % 128:
         raise ValueError(f"native weight packing requires hidden ({hidden}) and intermediate ({intermediate}) divisible by 128")
-    _expect_scale_staging(
-        "out.fc1_scale",
-        out.fc1_scale,
-        experts=experts,
-        raw_rows=gate_up,
-        raw_columns=hidden // 32,
-        dtype=sf_dtype,
-        device=fc1.device,
+    _validate_pack_staging(
+        ("fc1", fc1, out.fc1_payload, out.fc1_scale),
+        ("fc2", fc2, out.fc2_payload, out.fc2_scale),
+        forward=True,
     )
-    _expect_scale_staging(
-        "out.fc2_scale",
-        out.fc2_scale,
-        experts=experts,
-        raw_rows=hidden,
-        raw_columns=intermediate // 32,
-        dtype=sf_dtype,
-        device=fc1.device,
-    )
-    validate_training_non_aliasing(
-        {
-            "weights.fc1.data": fc1.data,
-            "weights.fc1.scale": fc1.scale,
-            "weights.fc2.data": fc2.data,
-            "weights.fc2.scale": fc2.scale,
-            "out.fc1_payload": out.fc1_payload,
-            "out.fc1_scale": out.fc1_scale,
-            "out.fc2_payload": out.fc2_payload,
-            "out.fc2_scale": out.fc2_scale,
-        }
-    )
+    is_mxfp4 = fc1.format._is_mxfp4
     if not is_mxfp4 or not _pack_w4a8(out.fc1_payload, out.fc1_scale, fc1, "forward"):
         if is_mxfp4:
             _copy_gate_up_interleaved_w4a8_forward(out.fc1_payload, fc1.data, intermediate)
@@ -501,74 +441,14 @@ def materialize_backward(
         raise ValueError("backward source weight shapes are inconsistent")
     if w1t.device != w2t.device:
         raise ValueError("backward source weights must share one device")
-    is_mxfp4 = w2t.format._is_mxfp4
-    if is_mxfp4:
-        _expect_staging_tensor(
-            "out.w2_transpose_payload",
-            out.w2_transpose_payload,
-            shape=(experts, intermediate, hidden // 2),
-            stride=(intermediate * (hidden // 2), hidden // 2, 1),
-            dtype=torch.uint8,
-            device=w2t.device,
-        )
-        _expect_staging_tensor(
-            "out.w1_transpose_payload",
-            out.w1_transpose_payload,
-            shape=(experts, hidden, intermediate),
-            stride=(hidden * intermediate, intermediate, 1),
-            dtype=torch.uint8,
-            device=w2t.device,
-        )
-    else:
-        _expect_staging_tensor(
-            "out.w2_transpose_payload",
-            out.w2_transpose_payload,
-            shape=tuple(w2t.data.shape),
-            stride=(hidden * intermediate, intermediate, 1),
-            dtype=w2t.data.dtype,
-            device=w2t.device,
-        )
-        _expect_staging_tensor(
-            "out.w1_transpose_payload",
-            out.w1_transpose_payload,
-            shape=tuple(w1t.data.shape),
-            stride=(2 * intermediate * hidden, hidden, 1),
-            dtype=w1t.data.dtype,
-            device=w2t.device,
-        )
-    sf_dtype = torch.float8_e8m0fnu
-    _expect_scale_staging(
-        "out.w2_transpose_scale",
-        out.w2_transpose_scale,
-        experts=experts,
-        raw_rows=intermediate,
-        raw_columns=hidden // 32,
-        dtype=sf_dtype,
-        device=w2t.device,
-    )
     if hidden % 128 or intermediate % 128:
         raise ValueError(f"native backward weight packing requires hidden ({hidden}) and intermediate ({intermediate}) divisible by 128")
-    _expect_scale_staging(
-        "out.w1_transpose_scale",
-        out.w1_transpose_scale,
-        experts=experts,
-        raw_rows=hidden,
-        raw_columns=2 * intermediate // 32,
-        dtype=sf_dtype,
-        device=w2t.device,
+    _validate_pack_staging(
+        ("w2_transpose", w2t, out.w2_transpose_payload, out.w2_transpose_scale),
+        ("w1_transpose", w1t, out.w1_transpose_payload, out.w1_transpose_scale),
+        forward=False,
     )
-    validate_training_non_aliasing(
-        {
-            "weights.w2_transpose.data": w2t.data,
-            "weights.w2_transpose.scale": w2t.scale,
-            "weights.w1_transpose.data": w1t.data,
-            "weights.w1_transpose.scale": w1t.scale,
-            "out.w2_transpose_payload": out.w2_transpose_payload,
-            "out.w2_transpose_scale": out.w2_transpose_scale,
-            "out.w1_transpose_payload": out.w1_transpose_payload,
-            "out.w1_transpose_scale": out.w1_transpose_scale,
-        }
-    )
+    is_mxfp4 = w2t.format._is_mxfp4
     if not is_mxfp4 or not _pack_w4a8(out.w2_transpose_payload, out.w2_transpose_scale, w2t, "plain"):
         out.w2_transpose_payload.copy_(w2t.data.transpose(1, 2) if is_mxfp4 else w2t.data)
         _copy_blocked_scales_plain(out.w2_transpose_scale, w2t.scale, raw_rows=intermediate, raw_columns=hidden // 32)

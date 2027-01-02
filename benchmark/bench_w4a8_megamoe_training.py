@@ -109,18 +109,7 @@ def run(args):
                     op.pack_forward_weights(forward, out=fstage)
                     op.pack_backward_weights(backward, out=bstage)
                 op.training_forward(x, idx, probs, weights=fw, out=f)
-                _, _, operands = op.training_backward(
-                    dy,
-                    idx,
-                    probs,
-                    weights=bw,
-                    fc1_preact=f.fc1_preact,
-                    fc1_a=f.fc1_a,
-                    fc1_sfa=f.fc1_sfa,
-                    valid_route_counts=f.valid_route_counts,
-                    expert_offsets=f.expert_offsets,
-                    out=b,
-                )
+                _, _, operands = op.training_backward(dy, idx, probs, weights=bw, saved_state=f.saved_state(), out=b)
                 op.training_wgrad(operands, out=dw, accumulate=False)
 
             for _ in range(3):

@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import wraps
 import math
@@ -16,6 +16,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from ._config import MoeEpConfig, MoeEpFc1WeightLayout, MoeEpModelConfig, _required_padded_rows
+from ._contracts import gather_training_preflight, training_preflight
 from ._types import (
     MoeEpNativeWeightStorageMode,
     MoeEpW4A8Weights,
@@ -159,6 +160,7 @@ class MoeEpW4A8(torch.nn.Module):
         self._versions: tuple[_MasterVersion, _MasterVersion] | None = None
         self._capture_id = None
         self._generation = 0
+        self._cold_roles = {"forward", "backward"} if config.parallel.ep_group is not None else set()
         self._captured_replays: weakref.WeakSet = weakref.WeakSet()
         e, h, i = self._op.experts_per_rank, config.model.hidden_size, config.model.intermediate_size
         self.fc1_weight = torch.nn.Parameter(torch.empty(e, 2 * i, h, device=device, dtype=dtype))
@@ -339,21 +341,23 @@ class MoeEpW4A8(torch.nn.Module):
             raise ValueError("expected a nonempty sequence of W4A8 layers")
         layers[0]._prepare(layers)
 
+    def _check_masters(self, device: torch.device) -> None:
+        if self._device is not None and (device != self._device or self.fc2_weight.device != self._device):
+            raise RuntimeError("cannot move a prepared MoeEpW4A8 to another device")
+        if self._device is None and (device.type != "cuda" or self.fc2_weight.device != device):
+            raise ValueError("place both parameters on the same CUDA device before prepare")
+        if self.fc1_weight.dtype != self.fc2_weight.dtype or self.fc1_weight.dtype not in (torch.bfloat16, torch.float32):
+            raise TypeError("master weights must share BF16 or FP32 dtype")
+
     def _prepare(self, shared):
         if self._device is not None:
             if self._closed:
                 raise RuntimeError("MoeEpW4A8 is closed")
             if shared:
                 raise RuntimeError("prepare_shared requires unprepared layers")
-            device = self.fc1_weight.device
-            if device != self._device or self.fc2_weight.device != self._device:
-                raise RuntimeError("cannot move a prepared MoeEpW4A8 to another device")
-            if self.fc1_weight.dtype != self.fc2_weight.dtype or self.fc1_weight.dtype not in (torch.bfloat16, torch.float32):
-                raise TypeError("master weights must share BF16 or FP32 dtype")
+            self._check_masters(self.fc1_weight.device)
             self._check_stream()
             return
-
-        from ._backend import gather_training_preflight, training_preflight
 
         resolved = self._op._execution_state.resolved_config
         device = None
@@ -361,12 +365,8 @@ class MoeEpW4A8(torch.nn.Module):
         try:
             if self._closed:
                 raise RuntimeError("MoeEpW4A8 is closed")
-            weight_device = self.fc1_weight.device
-            if weight_device.type != "cuda" or self.fc2_weight.device != weight_device:
-                raise ValueError("place both parameters on the same CUDA device before prepare")
-            device = weight_device
-            if self.fc1_weight.dtype != self.fc2_weight.dtype or self.fc1_weight.dtype not in (torch.bfloat16, torch.float32):
-                raise TypeError("master weights must share BF16 or FP32 dtype")
+            device = self.fc1_weight.device
+            self._check_masters(device)
             if _capture_id(device) is not None:
                 raise RuntimeError("prepare and warm up MoeEpW4A8 before graph capture")
             for layer in shared:
@@ -391,9 +391,12 @@ class MoeEpW4A8(torch.nn.Module):
         if any(other != policy for other in policies):
             raise RuntimeError("W4A8 checkpoint and route window policies must agree across the EP group")
         assert device is not None
-        self._op.prepare_training(device=device)
+        # A first evaluation can run in inference mode. Persistent storage
+        # must remain writable when a later call enables autograd.
+        with torch.inference_mode(False):
+            self._op.prepare_training(device=device)
         try:
-            with torch.cuda.device(device), training_preflight(resolved, device=device, stage="W4A8 execution plan"):
+            with torch.inference_mode(False), torch.cuda.device(device), training_preflight(resolved, device=device, stage="W4A8 execution plan"):
                 self._executor = self._op._w4a8_executor(
                     recompute=self.recompute_fc1,
                     windowed=self.route_window_size < self.receive_capacity,
@@ -433,17 +436,20 @@ class MoeEpW4A8(torch.nn.Module):
         """Quantize both master parameters into reusable forward and DGrad buffers."""
         self.prepare()
         self.invalidate_weights()
-        self._weights = self._op.quantize_weights(self.fc1_weight, self.fc2_weight, fc1_layout=self.config.data_path.fc1_weight_layout, out=self._weights)
+        with torch.inference_mode(False):
+            self._weights = self._op.quantize_weights(self.fc1_weight, self.fc2_weight, fc1_layout=self.config.data_path.fc1_weight_layout, out=self._weights)
         self._capture_id = _capture_id(self._device)
         self._versions = _MasterVersion.read(self.fc1_weight), _MasterVersion.read(self.fc2_weight)
 
     def forward(self, activation: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, is_first_microbatch: bool | None = None) -> torch.Tensor:
-        """Return owned BF16 output. None tracks updates, True refreshes and False requires a valid cache.
+        """Return an owned BF16 (tokens, hidden) tensor on the module's CUDA device.
 
-        Each capture records a refresh on first use. Subsequent calls with
-        None reuse weights within that capture while masters are unchanged.
+        Pass contiguous BF16 or FP32 activations and (tokens, top_k) int32 IDs
+        and FP32 scores on that device. Keep tokens within max_tokens_per_rank.
+        By default, refresh on master updates and first use in each capture.
+        is_first_microbatch=True forces a refresh. False requires a valid cache.
         """
-        return self._apply_batches((activation, topk_idx, topk_weights), is_first_microbatch)[0]
+        return self.forward_microbatches(((activation, topk_idx, topk_weights),), is_first_microbatch=is_first_microbatch)[0]
 
     def forward_microbatches(self, batches, *, is_first_microbatch: bool | None = None) -> tuple[torch.Tensor, ...]:
         """Group a sequence of (x, ids, probabilities) triples in one first-order autograd operation.
@@ -452,23 +458,51 @@ class MoeEpW4A8(torch.nn.Module):
         returned through ordinary parameter edges exactly once. Every EP rank
         must supply the same positive number of batches in the same order.
         """
+        self.prepare()
+        with torch.cuda.device(self._device):
+            if "forward" in self._cold_roles:
+                # A rank-local input or quantization error must reach the other
+                # ranks before they enter the count reduction or peer kernel.
+                if _capture_id(self._device) is not None:
+                    raise RuntimeError("warm up the first EP forward before graph capture")
+                error = None
+                inputs = ()
+                try:
+                    inputs = self._prepare_batches(batches, is_first_microbatch)
+                except BaseException as exc:
+                    error = exc
+                counts = gather_training_preflight(
+                    self._executor.state.resolved_config, len(inputs) // 3, device=self._device, stage="first W4A8 forward", error=error
+                )
+                if len(set(counts)) != 1:
+                    raise RuntimeError("W4A8 microbatch count must agree across the EP group")
+            else:
+                inputs = self._prepare_batches(batches, is_first_microbatch)
+            return _W4A8Function.apply(self, self.fc1_weight, self.fc2_weight, *inputs)
+
+    def _first_launch(self, role):
+        if role not in self._cold_roles:
+            return nullcontext()
+        if _capture_id(self._device) is not None:
+            raise RuntimeError(f"warm up the first EP {role} before graph capture")
+        local = ExitStack()
+        local.enter_context(training_preflight(self._executor.state.resolved_config, device=self._device, stage=f"first W4A8 {role}"))
+        return local
+
+    def _prepare_batches(self, batches, is_first_microbatch):
+        if is_first_microbatch is not None and not isinstance(is_first_microbatch, bool):
+            raise TypeError("is_first_microbatch must be bool or None")
         batches = tuple(batches)
         if not batches or any(not isinstance(batch, (tuple, list)) or len(batch) != 3 for batch in batches):
             raise ValueError("expected nonempty (activation, ids, probabilities) triples")
-        return self._apply_batches(tuple(t for batch in batches for t in batch), is_first_microbatch)
-
-    def _apply_batches(self, inputs, is_first_microbatch):
-        if is_first_microbatch is not None and not isinstance(is_first_microbatch, bool):
-            raise TypeError("is_first_microbatch must be bool or None")
-        self.prepare()
-        with torch.cuda.device(self._device):
-            capture_id = _capture_id(self._device)
-            current = self._current() and capture_id == self._capture_id
-            if is_first_microbatch is False and not current:
-                raise RuntimeError("cannot reuse stale or missing W4A8 weights")
-            if not current or is_first_microbatch is True:
-                self.refresh_weights()
-            return _W4A8Function.apply(self, self.fc1_weight, self.fc2_weight, *inputs)
+        for batch in batches:
+            self._executor.validate_batch(*batch)
+        current = self._current() and _capture_id(self._device) == self._capture_id
+        if is_first_microbatch is False and not current:
+            raise RuntimeError("cannot reuse stale or missing W4A8 weights")
+        if not current or is_first_microbatch is True:
+            self.refresh_weights()
+        return tuple(t for batch in batches for t in batch)
 
     def make_replica_reducer(self, group, *, average: bool = True):
         """Collectively validate a data-parallel group and build a two-gradient reducer.
@@ -674,11 +708,14 @@ class MoeEpW4A8(torch.nn.Module):
 class _W4A8Function(torch.autograd.Function):
     @staticmethod
     def forward(ctx, layer, w1, w2, *inputs):
+        # An unused output must be distinguishable from a supplied zero gradient.
         ctx.set_materialize_grads(False)
         saved, outputs = [], []
         for offset in range(0, len(inputs), 3):
             x, ids, probs = inputs[offset : offset + 3]
-            y, state = layer._executor.forward(x, ids, probs, layer._weights.forward)
+            with layer._first_launch("forward") as local:
+                y, state = layer._executor.forward(x, ids, probs, layer._weights.forward, cold_start=local)
+            layer._cold_roles.discard("forward")
             saved.extend((ids, probs, *state))
             # Subsequent collectives reuse the plan's output storage.
             outputs.append(y.clone())
@@ -691,6 +728,14 @@ class _W4A8Function(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, *grad_outputs):
+        layer = ctx.layer
+        with layer._first_launch("backward") as local:
+            result = _W4A8Function._backward(ctx, grad_outputs, local)
+        layer._cold_roles.discard("backward")
+        return result
+
+    @staticmethod
+    def _backward(ctx, grad_outputs, local):
         layer = ctx.layer
         saved = ctx.saved_tensors
         if ctx.generation != layer._generation or not layer._current():
@@ -711,7 +756,9 @@ class _W4A8Function(torch.autograd.Function):
             inputs = []
             for i, dy in enumerate(grad_outputs):
                 idx, probs, *tensors = saved[i * width : (i + 1) * width]
-                dx, dp = layer._executor.backward(idx, probs, dy.contiguous(), tensors, layer._weights, gradients, accumulate)
+                dx, dp = layer._executor.backward(
+                    idx, probs, dy.contiguous(), tensors, layer._weights, gradients, accumulate, cold_start=local if i == 0 else None
+                )
                 inputs.extend((dx.clone() if needs[3 * i] else None, None, dp.clone() if needs[3 * i + 2] else None))
                 accumulate = True
             dw1 = dw2 = None

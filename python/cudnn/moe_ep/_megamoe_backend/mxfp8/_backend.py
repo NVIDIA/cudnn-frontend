@@ -431,7 +431,7 @@ class Mxfp8Backend:
                     if from_finalizer:
                         raise RuntimeError("deferred MoeEp MXFP8 backend cleanup skipped during CUDA graph capture")
                     raise RuntimeError("MoeEp MXFP8 backend cannot be closed during " "CUDA graph capture")
-                if not from_finalizer and (self._inference_resources is not None or self._training_state is not None):
+                if self._inference_resources is not None or self._training_state is not None:
                     torch.cuda.synchronize(self.device)
                 if self._failed_training_state is not None:
                     self._failed_training_state.close()
@@ -440,10 +440,7 @@ class Mxfp8Backend:
                 self._captured_weights.clear()
                 if self._training_state is not None:
                     if from_finalizer:
-                        try:
-                            self._training_state.close(from_finalizer=True)
-                        except TypeError:
-                            self._training_state.close()
+                        self._training_state.close(from_finalizer=True)
                     else:
                         self._training_state.close()
                     self._training_state = None

@@ -782,7 +782,7 @@ class Nvfp4Training:
             ids,
             prob,
             device=self.device,
-            validate_expert_ids=self.resolved.public_config.validation_mode == "strict",
+            validate_expert_ids=self.resolved.public_config.validation_mode != "trusted",
         )
 
     def check_weight(self, weights, backward):

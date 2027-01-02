@@ -1157,10 +1157,7 @@ class _Mxfp8TrainingState:
             self.combine_buffers = None
             if self._workspace is not None:
                 if from_finalizer:
-                    try:
-                        self._workspace.close(from_finalizer=True)
-                    except TypeError:
-                        self._workspace.close()
+                    self._workspace.close(from_finalizer=True)
                 else:
                     self._workspace.close()
                 self._workspace = None

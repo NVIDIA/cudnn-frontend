@@ -184,7 +184,12 @@ def pack_forward_weights(
     *,
     out: MoeEpForwardWeightStaging,
 ) -> MoeEpNativeForwardWeights:
-    """Materialize MXFP8 or MXFP4 (W4A8) forward weights into caller-owned native storage."""
+    """Pack axis-1 MXFP8 or MXFP4 weights into caller-owned native storage.
+
+    Supply contiguous FC1 (E, H, 2I) and FC2 (E, I, H) sources on one device.
+    The returned weights borrow the disjoint, 16-byte aligned buffers in out.
+    FC1 changes from gate-then-up order to interleaved 32-channel strips.
+    """
 
     from ._megamoe_backend.mxfp8._training_weights import materialize_forward
 
@@ -200,7 +205,11 @@ def pack_backward_weights(
     *,
     out: MoeEpBackwardWeightStaging,
 ) -> MoeEpNativeBackwardWeights:
-    """Materialize MXFP8 or MXFP4 (W4A8) backward weights into caller-owned native storage."""
+    """Pack separately quantized W2 (E, H, I) and W1 (E, 2I, H) transposes.
+
+    Use contiguous axis-1 MXFP8 or MXFP4 sources on one device. The returned
+    weights borrow the disjoint, 16-byte aligned buffers in out.
+    """
 
     from ._megamoe_backend.mxfp8._training_weights import materialize_backward
 
@@ -346,7 +355,11 @@ class MoeEp:
 
     @property
     def training_route_capacity(self) -> int:
-        """Guaranteed logical routes per receiving rank, before 128-row expert padding."""
+        """Routes guaranteed to fit per receiving rank after per-expert padding.
+
+        MXFP8 and W4A8 use 128-row blocks. NVFP4 uses 256-row blocks
+        and requires full routing capacity at preparation.
+        """
         return self._execution_state.resolved_config.receive_capacity.training_logical_route_capacity
 
     @property
@@ -1523,7 +1536,7 @@ class MoeEp:
         from . import _backend
 
         resolved = self._execution_state.resolved_config
-        _backend.validate_training_device(resolved, device)
+        validate_training_device(resolved, device)
         _backend.validate_config(resolved)
         _backend.validate_training_config(resolved)
         return _backend.create_backend(resolved, device).plan_training()
@@ -1568,8 +1581,11 @@ class MoeEp:
     ) -> MoeEpW4A8Weights:
         """Quantize (E, 2I, H) and (E, H, I) masters into both native orientations.
 
-        fc1_layout describes the master. The native destination always uses
-        interleaved 32-channel strips. Supply out to refresh stable addresses.
+        Use contiguous, 16-byte aligned BF16 or FP32 masters of the same dtype
+        on one Blackwell CUDA device. H and I must be multiples of 128.
+        fc1_layout describes the source. Native FC1 uses interleaved 32-channel
+        strips. Supply disjoint out buffers to refresh both orientations in
+        place. Warm up the dtype and layout before capture and reuse out.
         """
         with self._lifecycle_lock:
             if self._closed:
@@ -1639,7 +1655,9 @@ class MoeEp:
         eagerly with the same versioned weights before CUDA Graph capture.
         Keep those weights unchanged for replay.
 
-        MXFP8 requires kernel-native weights and the full forward output bundle.
+        MXFP8 and W4A8 require kernel-native weights and the full forward
+        output bundle returned by the training buffer contract. Keep the
+        state tensors alive and unchanged until backward consumes them.
 
         Return the active routed BF16 rows. Shared forward also writes
         unweighted local rows to ``out.shared_output``. Supply one expert in
@@ -2310,11 +2328,8 @@ class MoeEp:
             if state.backend is not None:
                 close_backend = getattr(state.backend, "close", None)
                 if close_backend is not None:
-                    if from_finalizer:
-                        try:
-                            close_backend(from_finalizer=True)
-                        except TypeError:
-                            close_backend()
+                    if from_finalizer and state.resolved_config.public_config.parallel.training_symmetric_backend == "torch":
+                        close_backend(from_finalizer=True)
                     else:
                         close_backend()
                 self._execution_state = replace(state, backend=None)

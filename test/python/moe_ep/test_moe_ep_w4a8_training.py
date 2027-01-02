@@ -4,6 +4,7 @@
 """Native dual-output MXFP4 conversion and the torch training adapter."""
 
 from dataclasses import replace
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -12,24 +13,26 @@ import torch
 from cudnn import (
     BlockScaledTensor,
     MoeEp,
-    MoeEpBackwardWeightStaging,
     MoeEpBackwardWeights,
     MoeEpConfig,
     MoeEpDataPathConfig,
     MoeEpFc1WeightLayout,
-    MoeEpForwardWeightStaging,
     MoeEpForwardWeights,
     MoeEpModelConfig,
     MoeEpParallelConfig,
-    MoeEpTrainingSavedState,
+    MoeEpTrainingBackwardOutputs,
     MoeEpTrainingForwardOutputs,
+    MoeEpTrainingSavedState,
+    MoeEpTrainingWgradOutputs,
+    MoeEpTuningConfig,
     MoeEpW4A8,
     MoeEpW4A8Weights,
     MoeFormat,
     pack_backward_weights,
     pack_forward_weights,
 )
-from moe_ep.moe_ep_test_support import _mxfp8_test_device
+from cudnn.moe_ep._config import resolve_moe_ep_config
+from moe_ep.moe_ep_test_support import _make_w4a8_weight_staging, _mxfp8_test_device, quantize_mxfp4
 
 
 def _config(e=4, h=512, i=512, layout=MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32):
@@ -41,23 +44,6 @@ def _config(e=4, h=512, i=512, layout=MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_3
     )
 
 
-def _reference(weight):
-    # Tensor-only oracle. Resolve halfway points toward the even E2M1 code.
-    e, n, k = weight.shape
-    groups = weight.float().reshape(e, n, k // 32, 32)
-    amax = groups.abs().amax(-1)
-    m, exp = torch.frexp(amax * (1.0 / 6.0))
-    exp = torch.where(m == 0, -127, exp - (m == 0.5).int()).clamp(-127, 127)
-    scaled = groups.abs() * torch.exp2(-exp.float()).unsqueeze(-1)
-    codes = torch.zeros_like(scaled, dtype=torch.uint8)
-    for index, mid in enumerate((0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)):
-        codes += (scaled >= mid if index % 2 else scaled > mid).to(torch.uint8)
-    codes |= torch.signbit(groups).to(torch.uint8) << 3
-    data = (codes[..., ::2] | (codes[..., 1::2] << 4)).reshape(e, n, k // 2)
-    sf = (exp + 127).byte().view(torch.float8_e8m0fnu)
-    return BlockScaledTensor(data.transpose(1, 2).contiguous(), sf.transpose(1, 2).contiguous(), MoeFormat.MXFP4, (e, k, n), axis=1)
-
-
 def _tensors(pair):
     matrices = (pair.forward.fc1, pair.forward.fc2, pair.backward.w2_transpose, pair.backward.w1_transpose)
     return {f"{j}.{field}": getattr(matrix, field).view(torch.uint8) for j, matrix in enumerate(matrices) for field in ("payload", "scale")}
@@ -66,16 +52,28 @@ def _tensors(pair):
 def _expected(w1, w2, monkeypatch):
     from cudnn.moe_ep._megamoe_backend.mxfp8 import _training_weights
 
-    def buffers(t):
-        e, n, k = t.shape
-        return (torch.empty((e, n, k // 2), device=t.device, dtype=torch.uint8), torch.empty((e, n * k // 32), device=t.device, dtype=torch.float8_e8m0fnu))
-
-    t1, t2 = w1.mT, w2.mT
+    e, h, i = w2.shape
+    forward, backward = _make_w4a8_weight_staging(e, h, i, w2.device)
     with monkeypatch.context() as m:
         m.setattr(_training_weights, "_pack_w4a8", lambda *args: False)
-        fw = pack_forward_weights(MoeEpForwardWeights(_reference(w1), _reference(w2)), out=MoeEpForwardWeightStaging(*buffers(w1), *buffers(w2)))
-        bw = pack_backward_weights(MoeEpBackwardWeights(_reference(t2), _reference(t1)), out=MoeEpBackwardWeightStaging(*buffers(t2), *buffers(t1)))
+        fw = pack_forward_weights(MoeEpForwardWeights(quantize_mxfp4(w1.mT), quantize_mxfp4(w2.mT)), out=forward)
+        bw = pack_backward_weights(MoeEpBackwardWeights(quantize_mxfp4(w2), quantize_mxfp4(w1)), out=backward)
     return _tensors(MoeEpW4A8Weights(fw, bw))
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+def test_w4a8_quantize_checks_target_before_allocating(monkeypatch):
+    from cudnn.moe_ep._megamoe_backend.mxfp8 import _w4a8_quantize
+
+    device = _mxfp8_test_device(1, architectures=((10, 0), (10, 3)))
+    w1 = torch.empty(1, 256, 128, device=device)
+    w2 = torch.empty(1, 128, 128, device=device)
+    monkeypatch.setattr(_w4a8_quantize, "_KERNELS", {})
+    monkeypatch.setattr(_w4a8_quantize, "_allocate", Mock(side_effect=AssertionError("allocated before checking target")))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 7))
+    with MoeEp(_config(1, 128, 128)) as op, pytest.raises(NotImplementedError, match="Blackwell"):
+        op.quantize_weights(w1, w2)
 
 
 @pytest.mark.L0
@@ -154,6 +152,9 @@ def test_w4a8_autograd_lifecycle(dtype, monkeypatch):
         inputs = (x, p, *layer.parameters())
         with pytest.raises(RuntimeError, match="stale"):
             layer(x, idx, p, is_first_microbatch=False)
+        with pytest.raises(TypeError, match="contiguous torch.int32"):
+            layer.forward_microbatches([(x, idx, p), (x, idx.long(), p)])
+        quantize.assert_not_called()
         y = layer(x, idx, p)
         pair = layer._weights
         expected = y.detach().clone()
@@ -240,9 +241,62 @@ def test_w4a8_master_gradient_layouts():
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
+def test_w4a8_prepare_requires_cuda_masters():
+    with MoeEpW4A8(_config(), device="meta") as layer:
+        with pytest.raises(ValueError, match="same CUDA device"):
+            layer.prepare()
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_w4a8_memory_plan_checks_group_device(monkeypatch):
+    group = _mock_ep_group(monkeypatch, 2)
+    group.bound_device_id = torch.device("cuda:1")
+    with MoeEpW4A8.from_model(_config().model, max_tokens_per_rank=64, ep_group=group, device="meta") as layer:
+        with pytest.raises(ValueError, match="bound to cuda:1"):
+            layer._op._w4a8_plan_state(torch.device("cuda:0"))
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_w4a8_grouped_backward_requires_all_gradients():
+    from cudnn.moe_ep.w4a8 import _W4A8Function
+
+    from contextlib import nullcontext
+
+    layer = Mock(_accumulator=None, _generation=0)
+
+    layer._first_launch.return_value = nullcontext()
+    layer._executor.forward.side_effect = lambda x, *args, **kwargs: (x, ())
+    layer._check_stream.side_effect = AssertionError("entered backward with a missing gradient")
+    x = torch.ones(1, requires_grad=True)
+    batch = (x, torch.zeros(1, dtype=torch.int32), torch.ones(1))
+    first, _ = _W4A8Function.apply(layer, None, None, *batch, *batch)
+    with pytest.raises(ValueError, match="require a gradient"):
+        first.sum().backward()
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_w4a8_staged_backward_binds_saved_state():
+    from cudnn.moe_ep import _w4a8_windows as windows
+
+    plan = Mock(recompute=False, io={"backward_input": torch.empty(1)})
+    saved = MoeEpTrainingSavedState(*(torch.empty(1) for _ in MoeEpTrainingSavedState._fields))
+    with patch.object(windows, "launch_training_backward", autospec=True, return_value=(1, 2, 3)) as launch:
+        windows.TrainingPlan._run_backward(plan, Mock(), None, None, False, saved)
+    assert launch.call_args.kwargs["fc1_preact"] is saved.fc1_preact
+    assert launch.call_args.kwargs["staged"]
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
 def test_w4a8_state_contract():
+    from cudnn.moe_ep import _types
+
+    assert {"MoeEpW4A8Weights", "MoeEpTrainingSavedState"} <= set(_types.__all__)
     x = torch.empty(1)
-    out = MoeEpTrainingForwardOutputs(x)
+    out = MoeEpTrainingForwardOutputs(output=x, fc1_preact=None, fc1_a=x, fc1_sfa=x, valid_route_counts=x, expert_offsets=x)
     with pytest.raises(ValueError, match="five"):
         out.saved_state()
     tensors = [torch.empty(1) for _ in MoeEpTrainingSavedState._fields]
@@ -358,7 +412,6 @@ def test_w4a8_capacity_policy(monkeypatch, world, experts):
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_w4a8_capacity_and_route_field_limits(monkeypatch):
-    from cudnn.moe_ep._config import resolve_moe_ep_config
     from cudnn.moe_ep._megamoe_backend.mxfp8._config import Mxfp8KernelConfig
 
     group = _mock_ep_group(monkeypatch, 64)
@@ -396,7 +449,6 @@ def test_w4a8_capacity_and_route_field_limits(monkeypatch):
 )
 def test_w4a8_kernel_topology(monkeypatch, world, tokens, factor, dedup):
     """Build real kernel descriptors for a synthetic EP group, without allocating its buffers."""
-    from cudnn.moe_ep._config import resolve_moe_ep_config
     from cudnn.moe_ep._megamoe_backend._comm import PeerMapping
     from cudnn.moe_ep._megamoe_backend.mxfp8._backward_compile import prepare_backward_kernel
     from cudnn.moe_ep._megamoe_backend.mxfp8._compile import prepare_kernel
@@ -690,7 +742,23 @@ def test_w4a8_checkpoint_replay_and_compile_cache(monkeypatch):
 
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
-def test_w4a8_ring_wrap_matches_unbounded():
+def test_w4a8_single_token_partial_cluster():
+    """One 128-row pool leaves the second CTA without a valid routing score."""
+    device = _mxfp8_test_device(1, architectures=((10, 0), (10, 3)))
+    with MoeEpW4A8.from_model(_config(1, 128, 256).model, max_tokens_per_rank=1, device=device) as layer:
+        assert layer.physical_recv_pool_rows == 128
+        x = torch.ones(1, 128, dtype=torch.bfloat16, device=device)
+        ids = torch.zeros(1, 1, dtype=torch.int32, device=device)
+        p = torch.ones(1, 1, device=device)
+        y = layer(x, ids, p)
+        assert torch.isfinite(y).all()
+        torch.testing.assert_close(layer(x, ids, p.zero_()), torch.zeros_like(y), rtol=0, atol=0)
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.parametrize("checkpoint", [False, True], ids=["saved", "checkpoint-stress"])
+def test_w4a8_ring_wrap_matches_unbounded(checkpoint):
     """Cross multiple ring boundaries inside an expert with a ragged last tile."""
     device = _mxfp8_test_device(1, architectures=((10, 0), (10, 3)))
     stream = torch.cuda.Stream()
@@ -707,7 +775,7 @@ def test_w4a8_ring_wrap_matches_unbounded():
             with torch.no_grad():
                 expected = full(x, ids, scores)
             size = full._op._training_state.forward_prepared.kernel.get_workspace_sizes()[0]
-        with MoeEpW4A8.from_model(model, max_tokens_per_rank=tokens, device=device, fc1_ring_slots=1) as ring:
+        with MoeEpW4A8.from_model(model, max_tokens_per_rank=tokens, device=device, fc1_ring_slots=1, recompute_fc1=checkpoint) as ring:
             ring.load_state_dict(weights)
             ring.prepare()
             kernel = ring._op._training_state.forward_prepared.kernel
@@ -716,6 +784,24 @@ def test_w4a8_ring_wrap_matches_unbounded():
             with torch.no_grad():
                 for _ in range(3):
                     torch.testing.assert_close(ring(x, ids, scores), expected, atol=0, rtol=0)
+            if checkpoint:
+                from warm_stress import StressCase, assert_warm_stress
+
+                # Replay the staged checkpoint kernel alone. Its only public
+                # output is the symmetric buffer, before the module clones it.
+                plan = ring._executor
+                scratch = plan.execution.scratch
+                rows = kernel.ring_slots * kernel.mma_tiler[0]
+                assert_warm_stress(
+                    StressCase(
+                        name="W4A8 checkpoint FC1 ring",
+                        launch=lambda: plan._run_forward(ring._weights.forward),
+                        outputs={"y": scratch.forward_output, "overflow": scratch.forward_overflow},
+                        reference={"y": expected, "overflow": torch.zeros_like(scratch.forward_overflow)},
+                        thread_blocks=kernel.launch_cluster_count * kernel.cluster_shape_mn[0] * kernel.cluster_shape_mn[1],
+                        refills_per_launch=(tokens - 1) // rows,
+                    )
+                )
 
 
 @pytest.mark.L0
@@ -996,10 +1082,11 @@ def test_w4a8_shared_workspaces(monkeypatch, depth):
                 assert a._executor.concurrent_replay.launch_cluster_count == a._executor.replay_plan.launch_cluster_count // 2
                 assert a._executor.concurrent_backward.launch_cluster_count == a._executor.state.backward_prepared.launch_cluster_count // 2
                 slots = a._executor.ring.slots
-                for name in vars(slots[0].operands()):
+                operands = {name: t for name, t in vars(slots[0].operands()).items() if isinstance(t, torch.Tensor)}
+                for name in operands:
                     assert len({getattr(slot.operands(), name).data_ptr() for slot in slots}) == depth
                 assert a.memory_plan().wgrad_slot_bytes == sum(
-                    {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in vars(slots[0].operands()).values()}.values()
+                    {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in operands.values()}.values()
                 )
             assert a._executor.state is b._executor.state
             assert a._executor.graphs is not b._executor.graphs
@@ -1067,46 +1154,25 @@ def test_w4a8_shared_workspaces(monkeypatch, depth):
                 replay.reset()
 
 
-@pytest.mark.cpu_only_test
 @pytest.mark.L0
-def test_w4a8_hardening_host_contracts(monkeypatch):
-    """Host-side regression checks for state_dict, training plans, validation, and config gating."""
-    from types import MappingProxyType
-
-    from cudnn import MoeEpTuningConfig
-    from cudnn.moe_ep import _types
-    from cudnn.moe_ep._config import resolve_moe_ep_config
-    from cudnn.moe_ep._megamoe_backend._capability import validate_training_config
+@pytest.mark.cpu_only_test
+def test_w4a8_ring_defaults():
     from cudnn.moe_ep._megamoe_backend.mxfp8._config import Mxfp8KernelConfig
-    from cudnn.moe_ep.api import _validate_training_assert_capability
-    from cudnn.moe_ep.w4a8 import _training_plan
 
-    # 1. Public exports in _types.__all__
-    assert "MoeEpW4A8Weights" in _types.__all__
-    assert "MoeEpTrainingSavedState" in _types.__all__
+    def slots(config):
+        return Mxfp8KernelConfig.for_training_forward(resolve_moe_ep_config(config), launch_cluster_count=8).fc1_ring_slots
 
-    # 2. Plain MXFP8 phase_interleave keeps fc1_ring_slots disabled (0) when left at default None, while W4A8 keeps None
-    mxfp8_phase = resolve_moe_ep_config(
-        MoeEpConfig(
-            model=MoeEpModelConfig(num_experts=4, hidden_size=512, intermediate_size=512, top_k=2),
-            parallel=MoeEpParallelConfig(max_tokens_per_rank=64),
-            data_path=MoeEpDataPathConfig(operand_format=MoeFormat.MXFP8),
-            training_forward_tuning=MoeEpTuningConfig(scheduling="phase_interleave"),
-        )
+    mxfp8 = replace(
+        _config(), data_path=MoeEpDataPathConfig(operand_format=MoeFormat.MXFP8), training_forward_tuning=MoeEpTuningConfig(scheduling="phase_interleave")
     )
-    mxfp8_kernel_cfg = Mxfp8KernelConfig.for_training_forward(mxfp8_phase, launch_cluster_count=8)
-    assert mxfp8_kernel_cfg.fc1_ring_slots == 0
-    w4a8_phase = resolve_moe_ep_config(_config(4, 512, 512))
-    w4a8_kernel_cfg = Mxfp8KernelConfig.for_training_forward(w4a8_phase, launch_cluster_count=8)
-    assert w4a8_kernel_cfg.fc1_ring_slots is None
+    assert slots(mxfp8) == 0
+    assert slots(_config()) is None
 
-    # 2b. MoeEpTrainingForwardOutputs.saved_state() rejects missing fc1_preact
-    stub = torch.empty(1)
-    with pytest.raises(ValueError, match="all five forward state tensors"):
-        MoeEpTrainingForwardOutputs(output=stub, fc1_preact=None, fc1_a=stub, fc1_sfa=stub, valid_route_counts=stub, expert_offsets=stub).saved_state()
 
-    # 3. state_dict(keep_vars=True) detaches interleaved conversion; read-only MappingProxyType + shape mismatch work cleanly
-    with MoeEpW4A8(_config(1, 128, 256, MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32), device="cpu", dtype=torch.float32) as layer:
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_w4a8_read_only_checkpoint():
+    with MoeEpW4A8(_config(1, 128, 256), device="cpu", dtype=torch.float32) as layer:
         kept = layer.state_dict(keep_vars=True)
         assert kept["fc1_weight"].grad_fn is None
         frozen = MappingProxyType(layer.state_dict())
@@ -1118,21 +1184,25 @@ def test_w4a8_hardening_host_contracts(monkeypatch):
         with pytest.raises(RuntimeError, match="size mismatch"):
             layer.load_state_dict(bad)
 
-    # 4. _training_plan preserves explicit baseline + rank dedup when windowing strips rank dedup
-    base_cfg = replace(
-        _config(8, 512, 512),
-        training_forward_tuning=MoeEpTuningConfig(scheduling="phase_interleave"),
-        training_backward_tuning=MoeEpTuningConfig(dgrad_optimization="baseline", input_dedup_mode="rank"),
-    )
-    planned, _ = _training_plan(base_cfg, recompute=True, window=16)
-    assert planned.training_backward_tuning.dgrad_optimization == "baseline"
-    assert planned.training_backward_tuning.input_dedup_mode == "off"
 
-    ds3_cfg = replace(base_cfg, training_backward_tuning=MoeEpTuningConfig(dgrad_optimization="ds3_ep4_pattern"))
-    planned_ds3, _ = _training_plan(ds3_cfg, recompute=True, window=16)
-    assert planned_ds3.training_backward_tuning.dgrad_optimization == "rolling"
+@pytest.mark.parametrize("mode,expected", [("baseline", "baseline"), ("ds3_ep4_pattern", "rolling")])
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_w4a8_window_disables_rank_dedup(mode, expected):
+    from cudnn.moe_ep.w4a8 import _training_plan
 
-    # 5. 22-bit physical_recv_pool_rows limit enforced in both for_w4a8_training and validate_training_config
+    tuning = MoeEpTuningConfig(dgrad_optimization=mode, input_dedup_mode="rank")
+    config = replace(_config(e=8), training_forward_tuning=MoeEpTuningConfig(scheduling="phase_interleave"), training_backward_tuning=tuning)
+    planned, _ = _training_plan(config, recompute=True, window=16)
+    assert planned.training_backward_tuning.dgrad_optimization == expected
+    assert planned.training_backward_tuning._effective_input_dedup_mode == "off"
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_w4a8_oversized_physical_pool():
+    from cudnn.moe_ep._megamoe_backend._capability import validate_training_config
+
     big_model = MoeEpModelConfig(num_experts=8, hidden_size=512, intermediate_size=512, top_k=2)
     big_cfg = MoeEpConfig.for_w4a8_training(big_model, max_tokens_per_rank=128, physical_recv_pool_rows=1 << 22)
     assert big_cfg.training_backward_tuning.dgrad_optimization == "rolling"
@@ -1140,26 +1210,22 @@ def test_w4a8_hardening_host_contracts(monkeypatch):
     with pytest.raises(NotImplementedError, match="2\\*\\*22"):
         validate_training_config(resolve_moe_ep_config(bad_rank_cfg))
 
-    # 6. drop_on_overflow=True with validation_mode='async' still validates _assert_async
-    async_drop_cfg = resolve_moe_ep_config(
-        replace(_config(4, 512, 512), parallel=MoeEpParallelConfig(max_tokens_per_rank=64, drop_on_overflow=True), validation_mode="async")
-    )
-    with monkeypatch.context() as m:
-        m.setattr(torch, "_assert_async", None)
-        with pytest.raises(RuntimeError, match="_assert_async"):
-            _validate_training_assert_capability(async_drop_cfg)
 
-    # 7. Closed MoeEp rejects quantize_weights
-    op = MoeEp(_config(4, 512, 512))
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_w4a8_quantize_after_close():
+    op = MoeEp(_config())
     op.close()
     with pytest.raises(RuntimeError, match="closed"):
         op.quantize_weights(torch.empty(4, 1024, 512), torch.empty(4, 512, 512))
 
-    # 8. Direct-storage buffers reject negative/conjugate views while staged plain activations accept them
-    from cudnn.moe_ep._validation import validate_training_input, validate_training_wgrad_outputs
-    from cudnn import MoeEpTrainingBackwardOutputs, MoeEpTrainingWgradOutputs
 
-    resolved = resolve_moe_ep_config(_config(4, 512, 512))
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_w4a8_lazy_negative_views():
+    from cudnn.moe_ep._validation import validate_training_input, validate_training_wgrad_outputs
+
+    resolved = resolve_moe_ep_config(_config())
     x = torch.randn(4, 512, dtype=torch.bfloat16)
     idx = torch.zeros(4, 2, dtype=torch.int32)
     probs = torch.full((4, 2), 0.5, dtype=torch.float32)
@@ -1174,108 +1240,76 @@ def test_w4a8_hardening_host_contracts(monkeypatch):
     with pytest.raises(ValueError, match="negative view"):
         validate_training_wgrad_outputs(resolved, MoeEpTrainingWgradOutputs(torch._neg_view(dw1), dw2), device=torch.device("cpu"))
 
-    # 9. validation_mode="async" rejects bad dtype/contiguity/device before _validate_expert_ids runs
+
+@pytest.mark.parametrize("flag", ["enable_combine_wgrad", "enable_shared_expert"])
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_w4a8_prepare_checks_flag_type_before_compatibility(flag):
+    with MoeEp(_config()) as op, pytest.raises(TypeError, match=f"{flag} must be a bool"):
+        op.prepare_training(device="cpu", enable_inline_wgrad=True, **{flag: "yes"})
+
+
+@pytest.fixture
+def async_config():
+    parallel = MoeEpParallelConfig(max_tokens_per_rank=64, drop_on_overflow=True)
+    return resolve_moe_ep_config(replace(_config(), parallel=parallel, validation_mode="async"))
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_w4a8_async_drop_requires_device_assert(monkeypatch, async_config):
+    from cudnn.moe_ep.api import _validate_training_assert_capability
+
+    monkeypatch.setattr(torch, "_assert_async", None)
+    with pytest.raises(RuntimeError, match="_assert_async"):
+        _validate_training_assert_capability(async_config)
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_w4a8_async_checks_metadata_before_expert_ids(monkeypatch, async_config):
     from cudnn.moe_ep import _validation
 
-    called = []
-    with monkeypatch.context() as m:
-        m.setattr(_validation, "_validate_expert_ids", lambda *args, **kwargs: called.append(args))
-        bad_idx = torch.full((4, 2), -1, dtype=torch.int64)
-        with pytest.raises(TypeError, match="contiguous torch.int32"):
-            validate_training_input(async_drop_cfg, "activation", x, bad_idx, probs, device=torch.device("cpu"))
-        assert called == []
-        with pytest.raises(ValueError, match="must be on cuda:0"):
-            validate_training_input(async_drop_cfg, "activation", x, idx, probs, device=torch.device("cuda", 0))
-        assert called == []
-        # defer_async_expert_ids=True skips _validate_expert_ids until launch
-        assert validate_training_input(async_drop_cfg, "activation", x, idx, probs, device=torch.device("cpu"), defer_async_expert_ids=True) == 4
-        assert called == []
+    monkeypatch.setattr(_validation, "_validate_expert_ids", Mock(side_effect=AssertionError("unexpected expert-ID check")))
+    x = torch.empty(4, 512, dtype=torch.bfloat16)
+    idx = torch.zeros(4, 2, dtype=torch.int32)
+    probs = torch.full((4, 2), 0.5)
+    validate = _validation.validate_training_input
+    with pytest.raises(TypeError, match="contiguous torch.int32"):
+        validate(async_config, "activation", x, idx.long(), probs, device=x.device)
+    with pytest.raises(ValueError, match="must be on cuda:0"):
+        validate(async_config, "activation", x, idx, probs, device=torch.device("cuda", 0))
+    assert validate(async_config, "activation", x, idx, probs, device=x.device, defer_async_expert_ids=True) == 4
 
-    # 10. prepare_training type-checks enable_combine_wgrad / enable_shared_expert before enable_inline_wgrad compatibility
-    with MoeEp(_config(4, 512, 512)) as type_op:
-        with pytest.raises(TypeError, match="enable_combine_wgrad must be a bool"):
-            type_op.prepare_training(device="cpu", enable_inline_wgrad=True, enable_combine_wgrad="yes")
-        with pytest.raises(TypeError, match="enable_shared_expert must be a bool"):
-            type_op.prepare_training(device="cpu", enable_inline_wgrad=True, enable_shared_expert="yes")
 
-    # 11. launch_training_forward rejects non-symmetric out.output before async expert-ID assert or staging
-    from types import SimpleNamespace
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_w4a8_launch_rejects_bad_bindings_before_writes(monkeypatch, async_config, direction):
+    from cudnn.moe_ep._megamoe_backend.mxfp8 import _training_execute as execute
 
-    from cudnn.moe_ep._megamoe_backend.mxfp8 import _training_execute
-
-    async_calls = []
-    stage_calls = []
-    fwd_out = torch.empty((4, 512), dtype=torch.bfloat16)
-    wrong_out = torch.empty((4, 512), dtype=torch.bfloat16)
-    dummy_sfa = torch.empty(16, dtype=torch.uint8)
-    fake_state = SimpleNamespace(
-        resolved_config=async_drop_cfg,
-        weight_storage_mode="contiguous",
-        forward_prepared=SimpleNamespace(
-            config=SimpleNamespace(max_tokens_per_rank=64, fc1_pass="save", operand_format=MoeFormat.MXFP4_MXFP8, hidden=512, batch_invariant=False),
-            col_quant_sf_elements=16,
-        ),
-    )
-    fake_execution = SimpleNamespace(
-        scratch=SimpleNamespace(forward_output=fwd_out),
-    )
-    bad_out_bundle = MoeEpTrainingForwardOutputs(
-        output=wrong_out,
-        fc1_preact=torch.empty(1),
-        fc1_a=torch.empty(1),
-        fc1_sfa=dummy_sfa,
-        valid_route_counts=torch.empty(1),
-        expert_offsets=torch.empty(1),
-    )
-    with monkeypatch.context() as m:
-        m.setattr(_training_execute, "validate_training_expert_ids", lambda *args, **kwargs: async_calls.append(args))
-        m.setattr(_training_execute, "_stage_input", lambda *args, **kwargs: stage_calls.append(args))
+    for name in ("validate_training_expert_ids", "_stage_input"):
+        monkeypatch.setattr(execute, name, Mock(side_effect=AssertionError(f"unexpected {name}")))
+    config = SimpleNamespace(max_tokens_per_rank=64, fc1_pass="save", operand_format=MoeFormat.MXFP4_MXFP8, hidden=512, batch_invariant=False)
+    prepared = SimpleNamespace(config=config, col_quant_sf_elements=16)
+    state = SimpleNamespace(resolved_config=async_config, weight_storage_mode="contiguous", forward_prepared=prepared, backward_prepared=prepared)
+    x = torch.empty((4, 512), dtype=torch.bfloat16)
+    idx = torch.zeros(4, 2, dtype=torch.int32)
+    probs = torch.full((4, 2), 0.5)
+    dprob = torch.full_like(probs, 7.0)
+    out = torch.empty_like(x)
+    scratch = SimpleNamespace(forward_output=out, backward_output=out, dprob=dprob, backward_overflow=torch.ones(1, dtype=torch.int32))
+    args = (state, SimpleNamespace(scratch=scratch), x, idx, probs)
+    stub = torch.empty(1)
+    saved = MoeEpTrainingSavedState(stub, stub, torch.empty(16, dtype=torch.uint8), stub, stub)
+    if direction == "forward":
+        wrong = MoeEpTrainingForwardOutputs(output=torch.empty_like(out), **saved._asdict())
         with pytest.raises(ValueError, match="symmetric output buffer"):
-            _training_execute.launch_training_forward(fake_state, fake_execution, x, idx, probs, weights=None, out=bad_out_bundle)
-        assert async_calls == []
-        assert stage_calls == []
-
-        # 12. launch_training_backward rejects bad weights type before async expert-ID assert, staging, or dprob.zero_()
-        bwd_out = torch.empty((4, 512), dtype=torch.bfloat16)
-        dprob = torch.full((4, 2), 7.0, dtype=torch.float32)
-        bwd_state = SimpleNamespace(
-            resolved_config=async_drop_cfg,
-            weight_storage_mode="contiguous",
-            backward_prepared=SimpleNamespace(
-                config=SimpleNamespace(max_tokens_per_rank=64, operand_format=MoeFormat.MXFP4_MXFP8, hidden=512),
-            ),
-        )
-        bwd_execution = SimpleNamespace(
-            scratch=SimpleNamespace(backward_output=bwd_out, dprob=dprob, backward_overflow=torch.ones(1, dtype=torch.int32)),
-        )
-        bwd_bundle = MoeEpTrainingBackwardOutputs(
-            grad_activation=bwd_out,
-            dprob=dprob,
-            fc1_b=stub,
-            fc1_sfb=stub,
-            fc2_a=stub,
-            fc2_sfa=stub,
-            fc2_b=stub,
-            fc2_sfb=stub,
-        )
+            execute.launch_training_forward(*args, weights=None, out=wrong)
+    else:
+        backward = MoeEpTrainingBackwardOutputs(grad_activation=out, dprob=dprob, fc1_b=stub, fc1_sfb=stub, fc2_a=stub, fc2_sfa=stub, fc2_b=stub, fc2_sfb=stub)
         with pytest.raises(TypeError, match="MoeEpNativeBackwardWeights"):
-            _training_execute.launch_training_backward(
-                bwd_state,
-                bwd_execution,
-                x,
-                idx,
-                probs,
-                weights=None,
-                fc1_preact=stub,
-                fc1_a=stub,
-                fc1_sfa=stub,
-                valid_route_counts=stub,
-                expert_offsets=stub,
-                out=bwd_bundle,
-                caller_tensors=None,
-            )
-        assert async_calls == []
-        assert stage_calls == []
+            execute.launch_training_backward(*args, weights=None, out=backward, caller_tensors=None, **saved._asdict())
         assert torch.all(dprob == 7.0)
 
 
@@ -1319,17 +1353,19 @@ def test_w4a8_edge_cases_zero_tokens_frozen_none_grad_and_capture_reset():
     stream.wait_stream(torch.cuda.current_stream())
     model = _config(4, 512, 512).model
     with torch.cuda.stream(stream), MoeEpW4A8.from_model(model, max_tokens_per_rank=128, device=device) as layer:
-        # 1. T == 0 forward + backward
+        # First use in inference mode must leave a reusable training workspace.
         x0 = torch.empty(0, 512, device=device, dtype=torch.bfloat16, requires_grad=True)
         idx0 = torch.empty(0, 2, device=device, dtype=torch.int32)
         p0 = torch.empty(0, 2, device=device, dtype=torch.float32, requires_grad=True)
+        with torch.inference_mode():
+            assert layer(x0, idx0, p0).shape == (0, 512)
         y0 = layer(x0, idx0, p0)
         assert y0.shape == (0, 512)
         y0.backward(torch.empty_like(y0))
         assert layer.fc1_weight.grad.abs().max().item() == 0.0
         assert layer.fc2_weight.grad.abs().max().item() == 0.0
 
-        # 2. eval() / torch.no_grad() and frozen weights
+        # eval() / torch.no_grad() and frozen weights
         x = torch.randn(32, 512, device=device, dtype=torch.bfloat16, requires_grad=True)
         idx = torch.randint(0, 4, (32, 2), device=device, dtype=torch.int32)
         p = torch.rand(32, 2, device=device, requires_grad=True)
@@ -1344,12 +1380,12 @@ def test_w4a8_edge_cases_zero_tokens_frozen_none_grad_and_capture_reset():
         assert torch.isfinite(dx_f).all() and torch.isfinite(dp_f).all()
         layer.requires_grad_(True)
 
-        # 3. None grad_output in forward_microbatches raises clear ValueError
+        # Missing gradients must be rejected for grouped outputs.
         y_a, _y_b = layer.forward_microbatches([(x, idx, p), (x, idx, p)])
         with pytest.raises(ValueError, match="require a gradient"):
             y_a.backward(torch.ones_like(y_a))
 
-        # 4. capture_step exposes .reset() and rejects replay after explicit reset
+        # Explicit reset invalidates the replay.
         def step():
             return layer(x, idx, p)
 

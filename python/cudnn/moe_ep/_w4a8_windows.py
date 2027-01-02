@@ -13,6 +13,7 @@ from weakref import finalize
 import torch
 import torch.distributed as dist
 
+from ._contracts import training_preflight
 from ._megamoe_backend.mxfp8._compile import prepare_kernel
 from ._megamoe_backend.mxfp8._training_execute import launch_training_backward, launch_training_forward, launch_training_wgrad
 from ._megamoe_backend.mxfp8._training_wgrad import assemble_training_wgrad_operands
@@ -23,7 +24,7 @@ from ._types import (
     MoeEpTrainingSavedState,
     MoeEpTrainingWgradOutputs,
 )
-from ._validation import validate_training_input, validate_training_non_aliasing, validate_training_wgrad_outputs
+from ._validation import validate_training_expert_ids, validate_training_input, validate_training_non_aliasing, validate_training_wgrad_outputs
 
 
 class RouteWindows:
@@ -353,27 +354,38 @@ class TrainingPlan:
             self._stream_handle.close()
             self.windows = None
 
-    def _stage(self, value, idx, probs, *, backward=False):
+    def validate_batch(self, value, idx, probs):
         if not isinstance(value, torch.Tensor):
             raise TypeError(f"MoeEpW4A8 requires a plain BF16 or FP32 torch.Tensor, got {type(value).__name__}")
-        prefix = "backward" if backward else "forward"
         validate_training_input(
             self.state.resolved_config,
-            prefix,
+            "forward",
             value,
             idx,
             probs,
             device=self.state.device,
-            validate_expert_ids=not backward and self.config.validation_mode != "trusted",
+            validate_expert_ids=self.config.validation_mode == "strict",
         )
+
+    def _stage(self, value, idx, probs, *, backward=False):
+        prefix = "backward" if backward else "forward"
         self.state.stager.stage(value, idx, probs, self.io[prefix + "_input"], self.io[prefix + "_input_scale"], self.ids, self.scores)
 
-    def _run_forward(self, weights, record=None):
+    def _run_forward(self, weights, record=None, *, cold_start=None):
         return launch_training_forward(
-            self.state, self.execution, self.io["forward_input"], self.ids, self.scores, weights=weights, out=record, prepared=self.forward_plan, staged=True
+            self.state,
+            self.execution,
+            self.io["forward_input"],
+            self.ids,
+            self.scores,
+            weights=weights,
+            out=record,
+            prepared=self.forward_plan,
+            staged=True,
+            cold_start=cold_start,
         )
 
-    def _run_backward(self, weights, dest, layouts, accumulate, saved=None, slot=None, *, warm=False):
+    def _run_backward(self, weights, dest, layouts, accumulate, saved=None, slot=None, *, warm=False, cold_start=None):
         concurrent = slot is not None
         slot = self.primary if slot is None else slot
         if self.recompute:
@@ -387,8 +399,11 @@ class TrainingPlan:
                 out=slot.record,
                 prepared=self.concurrent_replay if concurrent else self.replay_plan,
                 prewarm=self.concurrent_replay if warm else None,
+                cold_start=cold_start,
                 staged=True,
             )
+            if cold_start is not None:
+                cold_start.enter_context(training_preflight(self.state.resolved_config, device=self.state.device, stage="first W4A8 DGrad"))
             saved = slot.record.saved_state()
         dx, dp, operands = launch_training_backward(
             self.state,
@@ -401,6 +416,7 @@ class TrainingPlan:
             caller_tensors=None,
             prepared=self.concurrent_backward if concurrent else None,
             prewarm=self.concurrent_backward if warm else None,
+            cold_start=cold_start,
             **saved._asdict(),
             staged=True,
         )
@@ -452,17 +468,24 @@ class TrainingPlan:
         self.windows.stop.zero_()
         self.windows.advance(self.ids)
 
-    def forward(self, x, idx, probs, weights):
+    def forward(self, x, idx, probs, weights, *, cold_start=None):
         with torch.cuda.device(self.state.device):
+            if self.config.validation_mode == "async":
+                validate_training_expert_ids(self.state.resolved_config, idx)
             self._stage(x, idx, probs)
-            if not self.recompute:
-                record = self._record()
-                return self._run_forward(weights, record)[: len(x)], tuple(record.saved_state())
+            record = None if self.recompute else self._record()
+            if cold_start is not None:
+                # Finish staging on all ranks before reducing route counts.
+                cold_start.close()
+            if self.windows is not None:
+                schedule = self.windows.schedule(self.ids)
+            if cold_start is not None:
+                cold_start.enter_context(training_preflight(self.state.resolved_config, device=self.state.device, stage="first W4A8 forward compilation"))
             if self.windows is None:
-                return self._run_forward(weights)[: len(x)], (x,)
-            schedule = self.windows.schedule(self.ids)
+                output = self._run_forward(weights, record, cold_start=cold_start)
+                return output[: len(x)], (x,) if self.recompute else tuple(record.saved_state())
             self._begin()
-            self.result.copy_(self._run_forward(weights))
+            self.result.copy_(self._run_forward(weights, cold_start=cold_start))
 
             def body():
                 torch.where(self.windows.active, self._run_forward(weights), self.result, out=self.result)
@@ -470,8 +493,9 @@ class TrainingPlan:
             self._tail("forward", body)
             return self.result[: len(x)], (x, schedule)
 
-    def backward(self, idx, probs, dy, tensors, weights, gradients, accumulate):
+    def backward(self, idx, probs, dy, tensors, weights, gradients, accumulate, *, cold_start=None):
         with torch.cuda.device(self.state.device):
+            validate_training_input(self.state.resolved_config, "backward", dy, idx, probs, device=self.state.device, validate_expert_ids=False)
             saved = None if self.recompute else MoeEpTrainingSavedState(*tensors)
             dest = layouts = None
             if gradients is not None:
@@ -485,7 +509,7 @@ class TrainingPlan:
                 self._stage(tensors[0], idx, probs)
             self._stage(dy, idx, probs, backward=True)
             if self.windows is None:
-                dx, dp, _ = self._run_backward(weights, dest, layouts, accumulate, saved)
+                dx, dp, _ = self._run_backward(weights, dest, layouts, accumulate, saved, cold_start=cold_start)
                 return dx[: len(idx)], dp[: len(idx)]
             self.windows.prefix.copy_(tensors[1])
             self._begin()
@@ -493,7 +517,7 @@ class TrainingPlan:
             # Compile both grids with the same stable operand layouts before
             # capturing conditional branches, even for a one-window warmup.
             warm = pipeline and ("pipeline", dest.fc1.dtype, accumulate) not in self.graphs and not torch.cuda.is_current_stream_capturing()
-            dx, dp, operands = self._run_backward(weights, None if pipeline else dest, layouts, accumulate, warm=warm)
+            dx, dp, operands = self._run_backward(weights, None if pipeline else dest, layouts, accumulate, warm=warm, cold_start=cold_start)
             self.result.copy_(dx)
             self.dp.copy_(dp)
             tail_dest = None

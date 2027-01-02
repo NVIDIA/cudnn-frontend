@@ -251,7 +251,10 @@ def launch_training_forward(
             compile_or_get(prewarm, inputs, execution.forward)
         _runtime_debug("training-forward.compile.end")
         _runtime_debug("training-forward.launch.begin")
-        compiled.callable(**build_runtime_kwargs(inputs, execution.forward, weight_storage_mode=state.weight_storage_mode))
+        kwargs = build_runtime_kwargs(inputs, execution.forward, weight_storage_mode=state.weight_storage_mode)
+        if cold_start is not None:
+            cold_start.close()
+        compiled.callable(**kwargs)
     _runtime_debug("training-forward.launch.end")
     _runtime_debug("training-forward.offsets.begin")
     if out is not None:
@@ -284,6 +287,7 @@ def launch_training_backward(
     staged: bool = False,
     prepared: PreparedMxfp8BackwardKernel | None = None,
     prewarm: PreparedMxfp8BackwardKernel | None = None,
+    cold_start: ExitStack | None = None,
 ) -> (
     tuple[
         torch.Tensor,
@@ -408,13 +412,10 @@ def launch_training_backward(
             execution.backward.runtime.current_stream(),
         )
     _runtime_debug("training-backward.launch.begin")
-    compiled.callable(
-        **build_backward_runtime_kwargs(
-            inputs,
-            execution.backward,
-            weight_storage_mode=state.weight_storage_mode,
-        )
-    )
+    kwargs = build_backward_runtime_kwargs(inputs, execution.backward, weight_storage_mode=state.weight_storage_mode)
+    if cold_start is not None:
+        cold_start.close()
+    compiled.callable(**kwargs)
     _runtime_debug("training-backward.launch.end")
     if wgrad_out is not None:
         launch_combine_wgrad(state.combine_prepared, state.combine_callable, state.combine_buffers, combine_args)

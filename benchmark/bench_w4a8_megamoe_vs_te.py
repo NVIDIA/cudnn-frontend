@@ -26,6 +26,12 @@ import torch
 import torch.distributed as dist
 from torch.distributed.nn.functional import all_to_all_single
 
+# When present, TE must load its CUDA libraries before the frontend.
+try:
+    import transformer_engine
+except (ImportError, OSError):
+    pass
+
 import cudnn
 
 
@@ -39,9 +45,12 @@ class TEExperts(torch.nn.Module):
 
     def __init__(self, args, device):
         super().__init__()
-        import transformer_engine.pytorch as te
-        from transformer_engine.common.recipe import CustomRecipe
-        from transformer_engine.pytorch.custom_recipes.quantizer_factory_zoo import mxfp4_weight_mxfp8_activation_factory
+        try:
+            import transformer_engine.pytorch as te
+            from transformer_engine.common.recipe import CustomRecipe
+            from transformer_engine.pytorch.custom_recipes.quantizer_factory_zoo import mxfp4_weight_mxfp8_activation_factory
+        except ImportError as error:
+            raise RuntimeError("TE comparison requires a Transformer Engine build with the MXFP4-weight MXFP8-activation custom recipe") from error
 
         if not te.is_mxfp4_available():
             raise RuntimeError(te.is_mxfp4_available(return_reason=True))
@@ -62,7 +71,7 @@ class TEExperts(torch.nn.Module):
             self.ep = ep
             # NCCL EP keeps dispatch handles live until the matching backward.
             pending = args.microbatches if args.grouped else 1
-            self.buffers = tuple(
+            self.ep_buffers = tuple(
                 ep.EpBuffer(args.topk, args.tokens, args.hidden, self.local, alignment=32, payload_dtype=payload, device=device) for _ in range(pending)
             )
             self.next_buffer = 0
@@ -79,8 +88,8 @@ class TEExperts(torch.nn.Module):
     def forward(self, x, idx, probs, *, is_first_microbatch):
         t, k = idx.shape
         if self.routing == "nccl-ep":
-            buffer = self.buffers[self.next_buffer]
-            self.next_buffer = (self.next_buffer + 1) % len(self.buffers)
+            buffer = self.ep_buffers[self.next_buffer]
+            self.next_buffer = (self.next_buffer + 1) % len(self.ep_buffers)
             grouped, scores, counts = self.ep.ep_dispatch(buffer, x.to(buffer.payload_dtype), idx, probs)
             splits = [((n + 31) // 32) * 32 for n in counts.tolist()]
             if sum(splits) != grouped.size(0):
@@ -138,19 +147,6 @@ def build(args, backend, device):
                 recycle_wgrad=True,
                 wgrad_ring_slots=args.wgrad_ring_slots,
             )
-        )
-    if not args.standard and args.recv_rows is None and args.combine == "bf16":
-        return cudnn.MoeEpW4A8.from_model(
-            model,
-            max_tokens_per_rank=args.tokens,
-            ep_group=dist.group.WORLD,
-            capacity_factor=args.capacity_factor,
-            device=device,
-            fc1_ring_slots=None if args.compact else args.fc1_ring_slots,
-            swiglu_io_precision=args.swiglu_io_precision,
-            combine_reduction=args.combine_reduction,
-            symmetric_backend=args.symmetric_backend,
-            **memory,
         )
     config = cudnn.MoeEpConfig.for_w4a8_training(
         model,
@@ -221,9 +217,9 @@ def step(layer, opt, data, fused, collect=False, *, grouped=False):
     opt.zero_grad(set_to_none=True)
     saved = {}
     te = isinstance(layer, TEExperts)
+    for x, _, p, _ in data:
+        x.grad = p.grad = None
     if grouped:
-        for x, _, p, _ in data:
-            x.grad = p.grad = None
         if te:
             ys = tuple(layer(x, idx, p, is_first_microbatch=(j == 0)) for j, (x, idx, p, _) in enumerate(data))
         else:
@@ -236,13 +232,10 @@ def step(layer, opt, data, fused, collect=False, *, grouped=False):
     else:
         with layer.accumulate_gradients() if fused and not te else nullcontext():
             for j, (x, idx, p, dy) in enumerate(data):
-                x.grad = p.grad = None
                 y = layer(x, idx, p, is_first_microbatch=(j == 0) if te else None)
                 y.backward(dy)
                 if collect:
-                    saved[f"y{j}"] = [y.detach()]
-                    saved[f"dx{j}"] = [x.grad]
-                    saved[f"dprob{j}"] = [p.grad]
+                    saved.update({f"y{j}": [y.detach()], f"dx{j}": [x.grad], f"dprob{j}": [p.grad]})
                 del y
     if fused and te:
         for param in layer.parameters():
@@ -323,11 +316,11 @@ def check_weights(mega, te, device):
     return not bad.any().item()
 
 
-def optimizer(layer, args):
-    if args.fused and isinstance(layer, TEExperts):
-        for param in layer.parameters():
+def optimizer(layers, args):
+    if args.fused and isinstance(layers[0], TEExperts):
+        for param in layers.parameters():
             param.main_grad = torch.empty_like(param)
-    return torch.optim.SGD(layer.parameters(), lr=args.lr, foreach=True)
+    return torch.optim.SGD(layers.parameters(), lr=args.lr, foreach=True)
 
 
 def build_layers(stack, args, backend, device):
@@ -350,7 +343,7 @@ def compare(args, device, data):
         passed = True
         for left, right in zip(mega, te, strict=True):
             passed &= check_weights(left, right, device)
-        opts = [optimizer(group[0] if len(group) == 1 else group, args) for group in (mega, te)]
+        opts = [optimizer(group, args) for group in (mega, te)]
 
         def collect(layers, opt):
             if len(layers) > 1:
@@ -375,9 +368,10 @@ def compare(args, device, data):
 
 def verify_replay(args, device, data):
     """Replay the same graph after changing routes and updating the masters."""
-    with build(args, "mega", device) as layer:
-        initialize(layer, device)
-        opt = optimizer(layer, args)
+    with ExitStack() as stack:
+        layers = build_layers(stack, args, "mega", device)
+        opt = optimizer(layers, args)
+        layer = layers[0]
 
         def train():
             return step(layer, opt, data, args.fused, collect=True, grouped=args.grouped)
@@ -503,7 +497,7 @@ def measure(args, device, data):
             layer = layers[0]
             if args.backend == "mega":
                 report(dict(routes=layer.receive_capacity, window_routes=layer.route_window_size, padded_rows=layer.physical_recv_pool_rows))
-            opt = optimizer(layer if args.layers == 1 else layers, args)
+            opt = optimizer(layers, args)
 
             def train():
                 if args.layers > 1:

@@ -11,3 +11,8 @@ def training_rank_mode(mode):
     if mode not in ("off", "rank"):
         raise ValueError(f"Unsupported training input_dedup_mode {mode!r}. Choose off or rank (ordered unique list).")
     return mode
+
+
+def token_comm_dedup_mode(mode, *, is_w4a8):
+    """W4A8 deduplicates packed rows directly. MXFP8 uses ordered dispatch."""
+    return "unique_list" if mode == "rank" and not is_w4a8 else mode

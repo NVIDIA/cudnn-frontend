@@ -181,7 +181,7 @@ architecture:
   `"rolling"` keeps M1 traversal. `"rank_dedup"` (alias `"ds3_ep4_pattern"`)
   supports both BF16 and MXFP8 combine for MXFP8 E4M3 and W4A8
   (`MoeFormat.MXFP4_MXFP8`) on SM100 and SM103 when `intermediate_size <= 3840`
-  and the full receive pool meets the frontend's rank deduplication limits. For
+  and the [rank deduplication limits](#overflow) hold. For
   unsupported workloads, `prepare_training()` raises `NotImplementedError`.
 
 For example:
@@ -242,11 +242,8 @@ MoeEpTuningConfig(
 )
 ```
 
-Rank deduplication requires a receive pool large enough for all routes in the
-EP topology. Use `physical_recv_pool_rows=None` to size it automatically, or
-set an explicit capacity that meets the same bound. Training preparation
-raises `NotImplementedError` if the required padded capacity reaches
-`2**22` rows.
+Rank deduplication requires [full padded capacity](#overflow). Leave
+`physical_recv_pool_rows=None` to size the receive pool automatically.
 
 ### Forward kernel scheduling and transport
 
@@ -293,9 +290,8 @@ messages name:
   CUDA Graphs with mixed CGA at EP2, EP4, EP8, EP16 and EP32.
 - On Blackwell SM100 and SM103, `scheduling="phase_interleave"` requires
   `token_back_mode="epi_warps"`. Uncapped W4A8 training with the default
-  flag batch uses rank deduplication when the full padded routes fit
-  and the pool meets the frontend limits. Mixed-CGA launches are unavailable and FC2 bulk
-  stores require MXFP8 combine.
+  flag batch uses rank deduplication within the [route limits](#overflow).
+  Mixed-CGA launches are unavailable and FC2 bulk stores require MXFP8 combine.
 
 The forward kernel is persistent: every launched CTA must be co-resident.
 The backend sizes the launch from the device's occupancy, so MoeEp requires
@@ -774,27 +770,22 @@ with cudnn.MoeEpW4A8.from_model(
         optimizer.step()
 ```
 
-`from_model` selects BF16 masters by default, interleaved FC1 storage,
-BF16 combine, async ID checks and a phase-interleaved forward. It uses
-`rank_dedup` DGrad if the actual padded pool can cover every route and
-the route metadata fits. Otherwise it uses rolling DGrad. Above I = 3840
-the ready mask requires baseline DGrad. The explicit `MoeEpW4A8(config, device=..., dtype=...)` constructor
-keeps the supplied validation and layout. Windowing uses rolling DGrad when the physical pool is too small for rank deduplication.
+`from_model` defaults to BF16 masters and combine, interleaved FC1 weights,
+async ID checks and phase-interleaved forward. It selects `rank_dedup`
+DGrad for a full pool within the [route limits](#overflow), rolling DGrad
+otherwise, and baseline DGrad above I = 3840. The explicit
+`MoeEpW4A8(config, ...)` constructor keeps the configured validation and layout.
 
-- `capacity_factor=None` supports every route from every rank. A finite factor of at least 1 requests a guarantee of
-  `ceil(factor * max_tokens_per_rank * top_k)` incoming routes per rank,
-  capped at the full topology. Rounding for 128-row expert padding may
-  increase that guarantee. Check `experts.receive_capacity` for the effective
-  limit and `experts.physical_recv_pool_rows` for allocated rows. Use the same
-  factor on every rank. Choose a bound only if the router can meet it. A real
-  [overflow](#overflow) is fatal with this preset.
 - Pass contiguous BF16 or FP32 `x`, int32 expert IDs and FP32 routing
   probabilities. The adapter produces an owned BF16 output. It copies
   activation and routing gradients out of shared symmetric buffers and
   materializes noncontiguous upstream gradients as needed. Gradients reach
   the master weights directly through the MXFP8 WGrad path. Double backward
   is unsupported.
-- The first eager call prepares collectively if needed. A pair of native
+- The first eager call prepares collectively if needed. Ranks exchange
+  input validation status and microbatch count before the first dispatch.
+  Later calls validate locally. Keep counts and call order aligned, including
+  across graph replays. A pair of native
   weights stays allocated until `close()`. By default PyTorch version counters,
   storage addresses and parameter identity detect optimizer updates and
   checkpoint loads. Call `invalidate_weights()` after external writes that
@@ -808,13 +799,10 @@ keeps the supplied validation and layout. Windowing uses rolling DGrad when the 
 
 ##### Scaling the EP group
 
-Pass any compatible EP process group to `from_model`. Group-relative ranks
-determine the local expert shard, peer table and routing. A subgroup can use
-non-contiguous global ranks. The group size must divide the
-global expert count evenly. The kernel specializes for group size and shape and receives the
-rank and peer addresses at launch. Rebuild the config and prepare a new
-instance for a different group. Reshard weights and optimizer state when
-changing the partition.
+The EP group size must divide the global expert count. Group-relative ranks
+own contiguous expert shards even if global ranks are noncontiguous.
+Use identical settings on all ranks. To change the group, reshard the
+checkpoint and prepare a new module.
 
 The current transport requires one peer-addressable NVLink domain. On a
 multi-host NVLink fabric, configure NVSHMEM and peer mappings across the
@@ -838,9 +826,14 @@ and checks outputs and gradients against an independent NCCL exchange
 with local expert execution. Confirm that the tests ran on every rank.
 A skipped test or a successful kernel compilation cannot verify peer access.
 
-For lower-level execution or an exact row budget, use the same selector
-without allocating parameters. The following reads the planned sizes before
-allocating device buffers.
+By default the pool covers every route. To cap it, set `capacity_factor`
+to at least 1 for a guarantee of `ceil(factor * max_tokens_per_rank * top_k)`
+routes per receiver, up to full capacity. Expert padding can increase the
+guarantee. Use a cap only when the router can enforce it. [Overflow](#overflow)
+is fatal. For unbounded skew with a smaller workspace, use
+[lossless windows](#w4a8-activation-memory).
+
+Inspect the effective capacity and storage before allocating buffers.
 
 ```python
 config = cudnn.MoeEpConfig.for_w4a8_training(
@@ -860,11 +853,6 @@ accepts a positive multiple of 128. The table gives illustrative sizes for
 | 16 | 16 | 526,208 | 67,456 | 65,551 |
 | 32 | 8 | 1,049,472 | 66,432 | 65,543 |
 | 64 | 4 | 2,097,536 | 65,920 | 65,539 |
-
-Full capacity scales with the global token count and can exceed available
-memory. A bounded pool saves memory when the router can guarantee its limit.
-The table describes storage geometry. Test every deployment on its target
-fabric before relying on its throughput or available memory.
 
 ##### SwiGLU precision
 
@@ -1010,7 +998,7 @@ with torch.cuda.stream(stream), cudnn.MoeEpW4A8.from_model(
     for batch in batches:
         copy_into_static_inputs(batch)
         result = replay()
-    del replay
+    replay.reset()
 ```
 
 `step` must accept no arguments and perform all work needed on each replay
@@ -1027,7 +1015,8 @@ Repeated close calls are safe. A closed module cannot be prepared again.
 ##### Native weight and saved-state APIs
 
 For explicit buffer ownership, configure `MoeEp` with the native
-`GATE_UP_INTERLEAVED_32` layout. Both H and I must be multiples of 128.
+`GATE_UP_INTERLEAVED_32` layout. Packing and quantization require H and I to be
+multiples of 128. Training also requires I to be divisible by 256.
 `quantize_weights` consumes contiguous, 16-byte aligned CUDA masters in
 the shapes above and accepts a separate `fc1_layout` for the input order
 (default `GATE_THEN_UP`). It quantizes both axes independently from the
@@ -1052,9 +1041,11 @@ results still have the lifetimes described below.
 
 For a training comparison with identical starting shards, weight refresh,
 dispatch, combine, autograd and SGD, use
-[`bench_w4a8_megamoe_vs_te.py`](../../benchmark/bench_w4a8_megamoe_vs_te.py).
-The torchrun world is the EP group. Use separate launches for `--backend compare`,
-`--backend mega` and `--backend te`. Memory sampling uses each rank's local
+[`bench_w4a8_megamoe_vs_te.py`](https://github.com/NVIDIA/cudnn-frontend/blob/develop/benchmark/bench_w4a8_megamoe_vs_te.py).
+Use separate torchrun launches for `--backend mega`, `--backend te` and
+`--backend compare`. The last two require a Transformer Engine build exposing
+`mxfp4_weight_mxfp8_activation_factory` and `MXFP4Quantizer`.
+The torchrun world is the EP group. Memory sampling uses each rank's local
 CUDA device and takes the maximum over the group. The default FC1 order
 is interleaved in memory. `--standard` selects gate-then-up. Numerical checks
 convert dW1 to gate-then-up. For a known load bound use `--capacity-factor`
@@ -1082,11 +1073,15 @@ The profiling pass follows wall timing and is included in device sampling.
 
 ##### W4A8 activation memory
 
-Use `memory_policy="balanced"` for automatic lossless windows and FC1
-recomputation, `"compact"` to also bound DGrad and recycle WGrad storage,
-`"pipelined"` for compact storage with two WGrad slots, or `"full"` for full saves. Omitting the policy preserves the existing defaults. For explicit control, pass a frozen policy instead
-of the individual factory options. With a fixed receive cap, set
-`route_window_size=0` to acknowledge the bound when recomputing.
+| `memory_policy` | Saved state and workspace |
+|---|---|
+| `"full"` (default) | Save forward intermediates for backward. |
+| `"balanced"` | Save inputs, recompute FC1 and split skewed routes into lossless windows. |
+| `"compact"` | Also bound DGrad storage and reuse the preactivation buffer for WGrad. |
+| `"pipelined"` | Use two compact WGrad slots to overlap consecutive windows. |
+
+Use a policy object to tune individual settings. With a fixed receive cap,
+set `route_window_size=0` to acknowledge the bound when recomputing.
 
 ```python
 # Equivalent to memory_policy="compact"
@@ -1143,81 +1138,42 @@ provider. Plan bytes exclude provider overhead. For NVSHMEM, benchmark
 allocator granularity, team count and reduction scratch at process launch.
 Size those settings for all users of the runtime.
 
-The following individual options select the balanced policy.
+**Lossless windows**
 
-```python
-experts = cudnn.MoeEpW4A8.from_model(
-    model, max_tokens_per_rank=4096, ep_group=ep_group, device=device,
-    recompute_fc1=True, route_window_size=None, fc1_ring_slots=None,
-)
-```
+With recomputation and no receive cap, `route_window_size=None` budgets
+1.25 times the mean route count at maximum length, with room for one whole
+token from each source. An explicit budget must be at least
+`ep_size * top_k` routes per receiver before padding. Zero selects one pass.
+Inspect `route_window_size` for the effective per-pass limit,
+`physical_recv_pool_rows` for storage and `receive_capacity` for the total
+route guarantee.
 
-The factory derives allocation sizes from the EP group, expert partition,
-fan-out and maximum local tokens. Changing the group requires a new plan
-and repartitioned weights. Use the same settings on every rank.
+One EP all-reduce of counts gives each GPU the same partition. Windows keep
+all choices of a token together. A CUDA Graph conditional loop processes
+additional windows without reading counts on the host. Backward reuses
+the partition and reruns dispatch and FC1 to rebuild the saved tensors.
+Only the first WGrad honors the caller's accumulation mode. Later windows
+add to the same destinations, which can change rounding, especially in BF16.
+Use NCCL and a CUDA runtime with conditional graph nodes. Warm each gradient
+dtype before capture.
 
-- **FC1 ring.** `fc1_ring_slots=None` in the W4A8 factory selects a bounded
-  post-SwiGLU data and scale pool when it saves space. The phase-interleaved
-  schedule bounds how far FC1 can advance while preserving deferred consumer
-  admission. A slot holds a cluster token tile. The producer waits until all
-  FC2 readers of the previous block have retired. A positive setting is a floor
-  subject to the safe scheduler minimum. Zero selects the unbounded pool.
-  `MoeEpDataPathConfig.fc1_ring_slots` defaults to `None` (automatic for W4A8
-  and NVFP4; disabled/`0` for ordinary MXFP8; pass `0` explicitly to disable
-  the W4A8 ring).
-  The ring shrinks forward scratch. Backward can still determine peak
-  allocation because the two phases share scratch.
-- **DGrad ring.** On Blackwell, `dgrad_ring_slots=None` uses a bounded
-  pool for the rowwise MXFP8 intermediate and its scales when rolling
-  DGrad can reduce storage. Each dFC2 producer waits for the preceding
-  generation's dFC1 readers before reusing its slot. A positive floor
-  requires rolling DGrad and respects the scheduler minimum. Zero disables
-  the ring. The plan reports zero if the full pool is smaller or equal.
-- **WGrad reuse.** `recycle_wgrad=True` requires FC1 recomputation.
-  One slot holds a route window. After dGLU consumes the BF16 preactivation,
-  the column quantizer writes the FC2 output gradient and scales into that
-  space. Column data, scales and expert offsets stay private to the slot
-  until both grouped WGrads retire.
-- **WGrad pipeline.** `wgrad_ring_slots=1` serializes WGrad and the next
-  producer. Positive depths above one require recomputation and windows.
-  The plan caps depth at the maximum number of windows. The device plans
-  a group of successors and forks the next FC1 replay and DGrad from the
-  current WGrad. A single ordered consumer updates the gradient pair.
-  Concurrent WGrad uses persistent tile claims and half the resident
-  cluster budget. Concurrent replay and DGrad also halve their resident
-  cluster counts when router residency and workspace layouts permit.
-  The first producer and final WGrad use full grids. Wrapping a slot
-  waits for its last reader. A partial group drains only
-  the valid windows. Actual overlap depends on kernel occupancy. Each extra
-  slot costs `plan.wgrad_slot_bytes` plus a small GPU schedule. Lowering
-  the route budget reduces per-slot storage and can require extra passes.
-  Prefer `"compact"` if most steps fit one window.
-- **Checkpointing.** `recompute_fc1=True` retains the source activation,
-  IDs, probabilities and a small load table when using windows. The first
-  forward skips the preactivation and column-quantized WGrad saves.
-  Backward redispatches the inputs and runs only FC1 to regenerate those
-  tensors in reusable storage. It then runs dGLU and both grouped WGrads.
-  The additional dispatch and GEMM cost time. The default is full save.
-- **Lossless windows.** With checkpointing and no explicit receive cap,
-  `route_window_size=None` targets 1.25 times the mean route count at
-  maximum input length, with room for at least one whole token from each
-  source. A positive value sets a per-receiver budget in routes before
-  padding. It must be at least `ep_size * top_k`. Zero selects one pass.
-  Expert padding can increase the actual per-pass limit. Inspect
-  `route_window_size`, `physical_recv_pool_rows` and `receive_capacity`
-  on the module for the effective per-pass limit, storage rows and total
-  guaranteed capacity, respectively. A fixed receive cap disables automatic
-  windowing and retains its overflow policy.
+**Buffer reuse**
 
-One EP all-reduce of counts produces the same schedule on every GPU.
-Each window contains whole source tokens with all of their routes.
-A CUDA Graph conditional loop handles additional windows without reading
-route counts on the host. Forward and backward reuse the same partition.
-The first WGrad respects the caller's accumulation mode and later windows
-add to its destinations. Splitting the reduction can change rounding,
-especially for BF16 gradients. A heavily skewed router takes more passes.
-Use NCCL and a CUDA runtime supporting conditional graph nodes. Warm the
-layer and each requested gradient dtype before capturing a step.
+- `fc1_ring_slots` bounds post-SwiGLU data and scales. `dgrad_ring_slots`
+  bounds the rowwise MXFP8 intermediate and scales for rolling DGrad.
+  For each, `None` applies a ring when it saves space, zero disables it,
+  and a positive count sets a floor subject to the scheduler minimum.
+  Producers wait for all readers before reusing a tile. Both phases share
+  scratch, so the larger allocation determines peak storage.
+- `recycle_wgrad=True` requires recomputation. Once dGLU consumes the BF16
+  preactivation, the column quantizer reuses its space for FC2 gradients
+  and scales. The slot retains its data and offsets through both WGrads.
+- `wgrad_ring_slots=1` serializes windows. Larger depths require recomputation
+  and windows. Each extra slot costs `plan.wgrad_slot_bytes` plus a device
+  schedule. The plan caps depth at the maximum window count. A single
+  consumer updates gradients in order while the next window runs FC1 and
+  DGrad. Overlap depends on occupancy and router residency. Prefer
+  `"compact"` when most steps fit one window.
 
 ##### Sharing training workspace across layers
 
@@ -1277,7 +1233,7 @@ capture, a misaligned source, or a partial 128-by-128 byte tile uses PyTorch
 copies. When weights are unchanged, reuse the native packs across steps.
 
 For a training benchmark with WGrad, see
-[`bench_w4a8_megamoe_training.py`](../../benchmark/bench_w4a8_megamoe_training.py).
+[`bench_w4a8_megamoe_training.py`](https://github.com/NVIDIA/cudnn-frontend/blob/develop/benchmark/bench_w4a8_megamoe_training.py).
 Use `--repack` to include layout conversion from pre-quantized weights.
 
 #### Discrete expert allocations
@@ -1598,9 +1554,9 @@ Both read the operands returned by `training_backward` in place.
 - Each `(dtype, layout, storage, accumulate)` combination compiles once per
   process, at its first eager call. Run every combination eagerly before CUDA
   Graph capture; a first use during capture raises.
-- Results are bitwise identical to the grouped WGrad API on the same
-  operands, are bitwise reproducible across replays, and an expert's bytes do
-  not depend on the other experts' routes.
+- On the tested Rubin configurations, results match the grouped WGrad API
+  bit for bit across replays and are independent of other experts' routes.
+  These guarantees remain unverified on Blackwell.
 
 The Rubin kernel issues TMA descriptor overrides with a residue tensor. Every
 supported CUTLASS DSL, public `nvidia-cutlass-dsl` 4.8.0 and later, provides
@@ -1850,12 +1806,9 @@ for the supported calls, dimensions and top-k placement.
 - For MXFP8, Blackwell SM100 and SM103 support ordinary training. Set
   `batch_invariant=True` for MXFP8 inference on SM100 and SM103.
   Both targets use the Blackwell training kernels. Backward requires
-  epilogue combine and defaults to no rank deduplication; enabling rank
-  deduplication on Blackwell uses the `"rank_dedup"` preset (alias
-  `"ds3_ep4_pattern"`), which supports BF16 and MXFP8 combine when
-  `intermediate_size <= 3840` and the full receive pool meets the
-  frontend's rank deduplication limits. Unsupported backward transport modes raise
-  `NotImplementedError`. Both targets support `training_wgrad` for MXFP8
+  epilogue combine and defaults to no rank deduplication. See
+  [backward combine and dispatch](#backward-combine-and-dispatch) for
+  the supported profiles. Both targets support `training_wgrad` for MXFP8
   E4M3 operands via the Blackwell grouped WGrad kernel.
 - For W4A8 (`MoeFormat.MXFP4_MXFP8`), Blackwell SM100 and SM103 support
   training, including `training_wgrad` and `enable_inline_wgrad`. Backward
@@ -2117,9 +2070,7 @@ fit in 512 rows at block size 128. Counts of 129, 127, 128 and 128 require
 Batch invariance and rank input deduplication still require a pool that can
 hold the worst-case distribution.
 
-Rank deduplication requires space for all padded routes. The frontend
-limits the physical receive pool to fewer than `2**22` token rows
-and at most `2**22` scale rows. The W4A8 preset checks these limits after
-per-expert padding. If they fail it disables deduplication while preserving
-the selected pool size and all routes. An explicitly requested incompatible
-rank-deduplicated profile is rejected.
+For rank deduplication the frontend limits the physical pool to fewer
+than `2**22` token rows and at most `2**22` scale rows.
+The W4A8 preset disables deduplication outside these limits while preserving
+the pool size and routes. Explicit incompatible rank profiles fail preparation.

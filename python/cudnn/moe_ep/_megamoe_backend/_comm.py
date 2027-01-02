@@ -12,6 +12,7 @@ from typing import Optional, Protocol
 import torch
 import torch.distributed as dist
 
+from .._contracts import _training_collective
 from ._runtime import (
     RuntimeHandle,
     RuntimeUnavailableError,
@@ -63,7 +64,8 @@ class TorchSymmetricMemoryProvider:
             if symm.get_backend(device) not in (None, "CUDA"):
                 raise RuntimeUnavailableError("torch symmetric memory requires the CUDA backend")
             root = symm.empty((nbytes,), dtype=torch.uint8, device=device)
-        handle = symm.rendezvous(root, self.runtime.group)
+        with _training_collective():
+            handle = symm.rendezvous(root, self.runtime.group)
         with self.preflight("torch symmetric rendezvous validation"):
             if handle.rank != self.runtime.rank or handle.world_size != self.runtime.world_size:
                 raise RuntimeUnavailableError("torch symmetric mapping does not match the EP group")
@@ -74,13 +76,13 @@ class TorchSymmetricMemoryProvider:
         del tensor
         if self.handle is None:
             return
-        try:
-            if collective and self.runtime.world_size > 1 and self.runtime.group is not None and dist.is_available() and dist.is_initialized():
-                with torch.cuda.device(self.runtime.device):
-                    torch.cuda.synchronize(self.runtime.device)
-                    dist.barrier(group=self.runtime.group)
-        finally:
-            self.handle = None
+        if collective and self.runtime.world_size > 1 and self.runtime.group is not None and dist.is_available() and dist.is_initialized():
+            with torch.cuda.device(self.runtime.device):
+                torch.cuda.synchronize(self.runtime.device)
+                dist.barrier(group=self.runtime.group)
+        # Retain the peer mappings with the slab on a failed close so the
+        # caller can retry synchronization before releasing the allocation.
+        self.handle = None
 
     def peer_address(self, tensor: torch.Tensor, peer: int) -> int:
         # The rendezvous object retains each mapping for the entire slab lifetime.

@@ -203,7 +203,7 @@ class MoeEpDataPathConfig:
             raise TypeError("fc1_ring_overlap must be a bool")
         if self.nvfp4_fused_forward and self.fc1_ring_slots and not self.fc1_ring_overlap:
             raise ValueError("the native FC1 ring executes inside the overlapped MegaMoE kernel")
-        if self.fc1_ring_slots and self.compute_format is not MoeFormat.NVFP4 and not self.operand_format._is_w4a8:
+        if self.fc1_ring_slots and self.compute_format is not MoeFormat.NVFP4 and self.operand_format is not MoeFormat.MXFP4_MXFP8:
             raise ValueError("fc1_ring_slots requires compute_format=MoeFormat.NVFP4 or W4A8 training")
         if self.fc1_ring_slots and self.compute_format is MoeFormat.NVFP4 and not self.nvfp4_fused_forward:
             raise ValueError("fc1_ring_slots requires nvfp4_fused_forward=True")
@@ -244,7 +244,7 @@ class MoeEpDataPathConfig:
                 raise ValueError(f"unsupported operand_format={self.operand_format.value} with activation_format={self._activation_format.value}")
         for fmt in (MoeFormat.MXFP8_E5M2, MoeFormat.MXFP4, MoeFormat.MXFP4_MXFP8):
             if fmt in (self.combine_format, self.output_format):
-                raise ValueError(f"{fmt.name} is not supported as combine_format or output_format")
+                raise ValueError(f"{fmt.name} is supported only as an operand_format. Choose another combine_format or output_format")
         if not isinstance(self.apply_topk_in_fc1, bool):
             raise ValueError("apply_topk_in_fc1 must be a bool")
         if not isinstance(self.fc1_weight_layout, MoeEpFc1WeightLayout):
@@ -470,7 +470,7 @@ def _required_padded_rows(
 
 
 def _fits_rank_dedup(padded_rows: int, sf_rows: int) -> bool:
-    # Keep the frontend's conservative limits for pool_row + 1 and the zero-based SF row.
+    # Keep the frontend's conservative rank-dispatch bound for both pools.
     return padded_rows < (1 << 22) and sf_rows <= (1 << 22)
 
 
@@ -496,8 +496,6 @@ def _max_safe_logical_route_capacity(
             lower = candidate
         else:
             upper = candidate - 1
-    if lower <= 0:
-        raise ValueError("physical_recv_pool_rows cannot hold any positive logical route " f"capacity with padding_block={padding_block}: P={physical_rows}")
     return lower
 
 
@@ -569,7 +567,7 @@ def _resolve_receive_capacity(
         physical_rows,
         raw_route_count=raw_route_count,
         experts_per_rank=topology.experts_per_rank,
-        padding_block=_PHYSICAL_RECV_POOL_ALIGNMENT,
+        padding_block=training_padding,
     )
     return _ResolvedMoeEpReceiveCapacity(
         raw_route_count=raw_route_count,

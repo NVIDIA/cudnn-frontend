@@ -410,6 +410,19 @@ def _claim_grid_stride_work_id(work_id_state: GridStrideWorkIdState) -> Tuple[In
 
 
 @cute.jit
+def _consume_counter_broadcast(state: AtomicCounterWorkIdState) -> Int32:
+    """Read a claim or readiness word before allowing the leader's next st.async."""
+    pipeline = state.cluster_pipeline
+    broadcast = cute.make_tensor(state.broadcast_pointer, cute.make_layout((1,)))
+    pipeline.consumer_wait(state.consumer_state)
+    payload = broadcast[0]
+    cute.arch.fence_acq_rel_cta()
+    cute.arch.fence_proxy("async.shared", space="cta")
+    pipeline.sync_object_empty.arrive(state.consumer_state.index, Int32(0))
+    return payload
+
+
+@cute.jit
 def _claim_atomic_counter_work_id(
     work_id_state: AtomicCounterWorkIdState, atomic_counter_index=0
 ) -> Tuple[Int32, AtomicCounterWorkIdState]:
@@ -421,7 +434,6 @@ def _claim_atomic_counter_work_id(
         raise ValueError(
             f"atomic_counter_index must be in [0, {work_id_state.counter_count}), got {atomic_counter_index}."
         )
-    broadcast_tensor = cute.make_tensor(work_id_state.broadcast_pointer, cute.make_layout((1,)))
     cluster_pipeline = work_id_state.cluster_pipeline
     selected_counter_pointer = work_id_state.counter_pointer + Int32(atomic_counter_index)
 
@@ -453,10 +465,7 @@ def _claim_atomic_counter_work_id(
             mbarrier_arrive_expect_tx_on_peer(full_barrier_pointer, Int32(4), lane_idx)
     work_id_state.producer_state.advance()
 
-    cluster_pipeline.consumer_wait(work_id_state.consumer_state)
-    linear_work_id = broadcast_tensor[0]
-    cute.arch.fence_acq_rel_cta()
-    cluster_pipeline.sync_object_empty.arrive(work_id_state.consumer_state.index, Int32(0))
+    linear_work_id = _consume_counter_broadcast(work_id_state)
     work_id_state.consumer_state.advance()
     return linear_work_id, work_id_state
 
@@ -479,9 +488,6 @@ def broadcast_atomic_counter_ready(
     if cutlass.const_expr(not isinstance(ready_is_mask, bool)):
         raise TypeError("ready_is_mask must be a Python bool.")
 
-    broadcast_tensor = cute.make_tensor(
-        work_id_state.broadcast_pointer, cute.make_layout((1,))
-    )
     cluster_pipeline = work_id_state.cluster_pipeline
 
     if work_id_state.is_leader_cta:
@@ -517,12 +523,7 @@ def broadcast_atomic_counter_ready(
             )
     work_id_state.producer_state.advance()
 
-    cluster_pipeline.consumer_wait(work_id_state.consumer_state)
-    ready_payload = broadcast_tensor[0]
-    cute.arch.fence_acq_rel_cta()
-    cluster_pipeline.sync_object_empty.arrive(
-        work_id_state.consumer_state.index, Int32(0)
-    )
+    ready_payload = _consume_counter_broadcast(work_id_state)
     work_id_state.consumer_state.advance()
     return ready_payload != Int32(0), work_id_state
 
@@ -566,7 +567,6 @@ def claim_atomic_counter_ring_bounded_work_id(
     non-negative payloads are FC1 work IDs, ``-2`` skips without exhausting when
     ``fallback_to_fc2=False``, and ``-1 - fc2_id`` (negative) encodes an FC2 fallback claim.
     """
-    broadcast_tensor = cute.make_tensor(work_id_state.broadcast_pointer, cute.make_layout((1,)))
     cluster_pipeline = work_id_state.cluster_pipeline
     fc1_counter_pointer = work_id_state.counter_pointer
     fc2_counter_pointer = work_id_state.counter_pointer + Int32(1)
@@ -596,10 +596,7 @@ def claim_atomic_counter_ring_bounded_work_id(
             mbarrier_arrive_expect_tx_on_peer(full_barrier_pointer, Int32(4), lane_idx)
     work_id_state.producer_state.advance()
 
-    cluster_pipeline.consumer_wait(work_id_state.consumer_state)
-    payload = broadcast_tensor[0]
-    cute.arch.fence_acq_rel_cta()
-    cluster_pipeline.sync_object_empty.arrive(work_id_state.consumer_state.index, Int32(0))
+    payload = _consume_counter_broadcast(work_id_state)
     work_id_state.consumer_state.advance()
 
     claimed_stream = Int32(0)
@@ -648,9 +645,6 @@ def broadcast_atomic_counter_ready_or_claim(
             f"{work_id_state.counter_count}), got {atomic_counter_index}."
         )
 
-    broadcast_tensor = cute.make_tensor(
-        work_id_state.broadcast_pointer, cute.make_layout((1,))
-    )
     cluster_pipeline = work_id_state.cluster_pipeline
     selected_counter_pointer = (
         work_id_state.counter_pointer + Int32(atomic_counter_index)
@@ -716,12 +710,7 @@ def broadcast_atomic_counter_ready_or_claim(
             )
     work_id_state.producer_state.advance()
 
-    cluster_pipeline.consumer_wait(work_id_state.consumer_state)
-    payload = broadcast_tensor[0]
-    cute.arch.fence_acq_rel_cta()
-    cluster_pipeline.sync_object_empty.arrive(
-        work_id_state.consumer_state.index, Int32(0)
-    )
+    payload = _consume_counter_broadcast(work_id_state)
     work_id_state.consumer_state.advance()
     return payload == Int32(-1), payload, work_id_state
 

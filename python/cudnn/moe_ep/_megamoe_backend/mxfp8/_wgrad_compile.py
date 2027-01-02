@@ -447,9 +447,12 @@ def compile_wgrad_or_get(
 ) -> CompiledMxfp8Wgrad:
     """Return the cached callable; compiling during capture is an error."""
 
-    # On Blackwell dense mode, _select_kernel picks DenseKernel vs ReuseKernel
-    # from (m, n, pool_rows, experts), so distinguish short vs long pools in the key.
-    dense_token_bucket = (prepared.pool_rows // max(prepared.experts, 1)) if (variant.storage == "dense" and _is_blackwell_arch(prepared.architecture)) else 0
+    # Only the dense kernel family and its stage count depend on the pool size.
+    dense_token_bucket = 0
+    if variant.storage == "dense" and _is_blackwell_arch(prepared.architecture):
+        from ....gemm.cutedsl.grouped.wgrad._blockscaled_api import dense_output_token_class
+
+        dense_token_bucket = dense_output_token_class(prepared.pool_rows, prepared.experts, rubin=False)
     key = (
         gemm,
         variant,

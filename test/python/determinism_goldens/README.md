@@ -3897,6 +3897,23 @@ torchrun --standalone --nproc-per-node=4 -m pytest moe_ep/test_moe_ep_shared_exp
 torchrun --standalone --nproc-per-node=4 -m pytest -m L1 'moe_ep/test_moe_ep_combine_wgrad.py::test_training_initialization_recovery[shared]' 'moe_ep/test_moe_ep_combine_wgrad.py::test_training_initialization_late_rank[shared]'
 ```
 
+### W4A8 MegaMoE training
+
+On B300 with CuTe DSL 4.8.0, run the L0 cases in
+[`test_moe_ep_w4a8_training.py`](../moe_ep/test_moe_ep_w4a8_training.py)
+and [`test_moe_ep_w4a8_backward.py`](../moe_ep/test_moe_ep_w4a8_backward.py).
+No stored goldens change.
+
+- Dual quantization checks payload and scale bytes for both matrix
+  orientations against a tensor reference. Packing checks include partial tiles.
+- EP1 checkpoint forward compares the symmetric BF16 output and overflow
+  status with an unbounded run across ring reuse. The 18,433-token case uses
+  one resident block per SM. The stress control uses three.
+- The end-to-end test compares output, dX, routing gradients and both dWs
+  with a dequantized FP32 reference. Graph replay compares forward and dX
+  exactly. FP32 routing reductions can reorder across tiles, so tolerance
+  checks do not establish bitwise determinism.
+
 ### MoeEp staging and Blackwell EP1 backward (2026-12-16 UTC)
 
 The staging fixes on top of `093679382` were tested with cuDNN 9.29.0,

@@ -1621,6 +1621,20 @@ def test_training_agreement_checks_effective_config(monkeypatch, mismatch):
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
+def test_nvfp4_async_checks_expert_ids():
+    from cudnn import MoeFormat
+    from cudnn.moe_ep._nvfp4_training import Nvfp4Training
+
+    base = _training_config(validation_mode="async", drop_on_overflow=False, physical_recv_pool_rows=None)
+    config = replace(base.public_config, data_path=replace(base.public_config.data_path, compute_format=MoeFormat.NVFP4))
+    state = SimpleNamespace(resolved=replace(base, public_config=config), device=torch.device("cpu"))
+    x = torch.ones(1, config.model.hidden_size, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="valid global expert id"):
+        Nvfp4Training.validate_inputs(state, x, torch.tensor([[0, -1]], dtype=torch.int32), torch.ones(1, 2))
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
 def test_rank_dedup_route_limit_is_checked_only_in_training(monkeypatch):
     from cudnn import MoeEpTuningConfig
     from cudnn.moe_ep import _backend
@@ -3036,7 +3050,6 @@ def test_discrete_training_forward_backward_and_graph_match_reference(
 
     device = _training_device()
     _skip_forward_tuning_declined_on_device(device, forward_tuning)
-    _skip_dgrad_profile_declined_on_device(device, dgrad_optimization)
     args = make_forward_inputs(device)
     args = (*args[:4], args[4].float().contiguous())
     grad_output = _grad_output(device, args[0].shape[0], seed=20260911)
@@ -3272,11 +3285,6 @@ def _skip_forward_tuning_declined_on_device(device: torch.device, tuning: dict, 
         architecture.validate_forward_tuning("training_forward_tuning", MoeEpTuningConfig(**tuning), combine_format)
     except NotImplementedError as error:
         pytest.skip(str(error))
-
-
-def _skip_dgrad_profile_declined_on_device(device: torch.device, dgrad_optimization: str) -> None:
-    """No-op hook retained for callers: Blackwell SM100/SM103 and Rubin SM107 both support generic ds3_ep4_pattern."""
-    _ = (device, dgrad_optimization)
 
 
 _TRAINING_FORWARD_TUNING_CASES = {

@@ -253,7 +253,7 @@ class BlockScaledTensor:
 
 
 class MoeEpNativeWeightLayout(str, Enum):
-    """Versioned kernel-native MXFP8 weight layouts."""
+    """Versioned kernel-native MXFP8 and W4A8 weight layouts."""
 
     FORWARD_FC1_GATE_UP_INTERLEAVED_32_V1 = "mxfp8.forward_fc1.gate_up_interleaved_32.blocked_sf.v1"
     FORWARD_FC2_K_MAJOR_V1 = "mxfp8.forward_fc2.k_major.blocked_sf.v1"
@@ -290,7 +290,7 @@ def parse_native_weight_storage_mode(
 
 @dataclass(frozen=True)
 class MoeEpForwardWeights:
-    """Logical weights for MXFP8 packing or direct BF16 forward.
+    """Logical weights for MXFP8 or MXFP4 packing or direct BF16 forward.
 
     FC1 contains gate then up, or a single projection for BF16 pointwise experts.
     """
@@ -301,7 +301,7 @@ class MoeEpForwardWeights:
 
 @dataclass(frozen=True)
 class MoeEpBackwardWeights:
-    """Logical gate-then-up MXFP8 transpose sources for the fallback packer."""
+    """Logical MXFP8 or MXFP4 transposes for DGrad packing, with gate then up in FC1."""
 
     w2_transpose: BlockScaledTensor
     w1_transpose: BlockScaledTensor
@@ -309,7 +309,7 @@ class MoeEpBackwardWeights:
 
 @dataclass(frozen=True)
 class MoeEpNativeWeight:
-    """One kernel-executable payload plus Rubin blocked/interleaved scales."""
+    """One kernel-native payload and its blocked scales in the layout specified by layout_id."""
 
     payload: torch.Tensor
     scale: torch.Tensor

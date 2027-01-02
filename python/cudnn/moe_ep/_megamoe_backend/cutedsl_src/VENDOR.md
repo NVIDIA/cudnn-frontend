@@ -32,7 +32,7 @@ documented in the parent backend `README.md`.
   `f9b20e5eb7b8fa8bb587e5a259038a4967d9a963c77dce41bb8d025cb64f341d`.
 - **Expected vendored Python files**: 238 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `b3ba1887c98170910c8852263dd5b9031e7dbf946d28c1c7a19f024953be1820`.
+  `b54d107b09373662d076e936dd2fbad8646d457d61804d852eacd3afcb08e8f6`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
@@ -340,6 +340,10 @@ are included through import closure. This does not enable internode execution.
   Remove this overlay when upstream provides equivalent row-major output
   or after validating a layout migration with WGrad consumers and paged
   activation storage and restoration.
+- W4A8 forward and DGrad deduplicate packed rows by rank. MXFP8 retains
+  ordered dispatch. Ring claim broadcasts fence the shared load against
+  the peer's next async store before returning the slot. Keep these changes
+  until upstream provides the same dispatch and reuse guarantees.
 - Blackwell W4A8 forward and backward pass expert ownership to
   `helpers/topk_reduce.py` for optional BF16 rank partials, with explicit
   guards rejecting unsupported `rank_bf16` transport/scalar/in-kernel paths,
@@ -357,7 +361,8 @@ are included through import closure. This does not enable internode execution.
   and PDL column branches are unused by FE. Remove this overlay when upstream supports row-major clearing
   or MoeEP adopts the upstream K-major layout.
 - Blackwell `training/mega/fwd_glu/glu_mxfp8_*` carries W4A8 (`mxfp4_mxfp8`)
-  weight support, phase-interleaved FC1 ring-slot reuse, an `fc1_only`
+  weight support, guarded score loads for partial CTAs, phase-interleaved
+  FC1 ring-slot reuse, an `fc1_only`
   checkpoint/recompute pass (skipping FC1 post-SwiGLU TMA stores when
   `fc1_only=True`), a separate unwrapped `fc2_output` tensor role so FC2
   epilogues do not alias ring-wrapped `"d"`, `async.global` acquire/release

@@ -289,7 +289,7 @@ def prepare_backward_kernel(
             weight_storage_mode=config.weight_storage_mode,
             **(
                 {"weight_dtype": weight_operand_dtype(config.operand_format), "bf16_swiglu_io": config.bf16_swiglu_io, "rank_bf16": config.rank_bf16}
-                if kernel_architecture.supports_w4a8
+                if config.operand_format._is_w4a8
                 else {}
             ),
             **selector_kwargs,

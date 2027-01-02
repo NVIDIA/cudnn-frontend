@@ -70,6 +70,20 @@ def _require_torchrun_environment() -> tuple[int, int, int, int]:
     )
 
 
+@pytest.fixture(autouse=True)
+def _require_transport(request):
+    params = getattr(getattr(request.node, "callspec", None), "params", {})
+    if params.get("backend") == "torch":
+        symm = pytest.importorskip("torch.distributed._symmetric_memory")
+        if not all(hasattr(symm, name) for name in ("empty", "rendezvous", "get_backend")):
+            pytest.skip("PyTorch CUDA symmetric memory is unavailable")
+    else:
+        try:
+            import nvshmem.core  # noqa: F401
+        except (ImportError, OSError):
+            pytest.skip("requires NVSHMEM")
+
+
 @pytest.fixture(scope="session")
 def torchrun_world():
     if not dist.is_available() or not dist.is_nccl_available():
@@ -86,11 +100,6 @@ def torchrun_world():
         architecture = architecture_for(torch.cuda.get_device_capability(device))
     except NotImplementedError as error:
         pytest.skip(str(error))
-    try:
-        import nvshmem.core  # noqa: F401
-    except (ImportError, OSError):
-        pytest.skip("multi-node MegaMoE MXFP8 tests require NVSHMEM")
-
     os.environ.setdefault("NVIDIA_IMEX_CHANNELS", "0")
     torch.cuda.set_device(device)
     if dist.is_initialized():
@@ -812,6 +821,45 @@ def test_w4a8_training_resume(torchrun_world):
             torch.testing.assert_close(resumed[key], reference[key], atol=1e-6, rtol=1e-5)
 
 
+def test_w4a8_first_forward_preflight(torchrun_world, monkeypatch):
+    """Reject one rank's invalid second batch before any rank dispatches the first."""
+    from cudnn import MoeEpModelConfig, MoeEpW4A8
+
+    world = torchrun_world
+    if not world.supports_w4a8 or world.world_size < 2:
+        pytest.skip("requires multiple W4A8 peers")
+    model = MoeEpModelConfig(num_experts=4 * world.world_size, hidden_size=512, intermediate_size=512, top_k=2)
+    with MoeEpW4A8.from_model(model, max_tokens_per_rank=8, ep_group=dist.group.WORLD, device=world.device) as layer:
+        layer.prepare()
+        x = torch.zeros(8, 512, device=world.device, dtype=torch.bfloat16)
+        ids = torch.zeros(8, 2, device=world.device, dtype=torch.int32)
+        p = torch.full((8, 2), 0.5, device=world.device)
+        with monkeypatch.context() as patch:
+            patch.setattr(layer._executor, "forward", lambda *args, **kwargs: pytest.fail("dispatched before preflight"))
+            with pytest.raises(TypeError if world.rank == 0 else RuntimeError, match="contiguous torch.int32"):
+                layer.forward_microbatches([(x, ids, p), (x, ids.long() if world.rank == 0 else ids, p)])
+            with pytest.raises(RuntimeError, match="microbatch count"):
+                layer.forward_microbatches([(x, ids, p)] * (1 if world.rank == 0 else 2))
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("staging failed")
+
+        def fail_before_launch(*args, **kwargs):
+            raise RuntimeError("launched before staging succeeded")
+
+        with monkeypatch.context() as patch:
+            if world.rank == 0:
+                patch.setattr(layer._executor, "_stage", fail)
+            patch.setattr(layer._executor, "_run_forward", fail_before_launch)
+            with pytest.raises(RuntimeError) as caught:
+                layer(x, ids, p)
+        # Agree before retry so a regression cannot send one rank into the kernel alone.
+        errors = [None] * world.world_size
+        dist.all_gather_object(errors, str(caught.value))
+        assert all("staging failed" in error for error in errors), errors
+        assert layer(x, ids, p).shape == x.shape
+
+
 def test_w4a8_training_peer_mapping_failure(torchrun_world, monkeypatch):
     """One missing peer must abort preparation on every rank before transport."""
     from cudnn import MoeEpModelConfig, MoeEpW4A8
@@ -842,7 +890,7 @@ def test_w4a8_lossless_skew_replay(torchrun_world, policy, backend):
         pytest.skip("requires multiple W4A8 peers")
     tokens = 513
     model = MoeEpModelConfig(num_experts=4 * world.world_size, hidden_size=512, intermediate_size=512, top_k=2)
-    options = dict(max_tokens_per_rank=tokens, ep_group=dist.group.WORLD, device=world.device)
+    options = dict(max_tokens_per_rank=tokens, ep_group=dist.group.WORLD, device=world.device, symmetric_backend=backend)
     stream = torch.cuda.Stream(device=world.device)
     stream.wait_stream(torch.cuda.current_stream(world.device))
     with torch.cuda.stream(stream):
@@ -861,7 +909,7 @@ def test_w4a8_lossless_skew_replay(torchrun_world, policy, backend):
             masters = full.state_dict()
             reference = step(full, hot)
 
-        with MoeEpW4A8.from_model(model, **options, memory_policy=policy, symmetric_backend=backend, combine_reduction="rank_bf16") as layer:
+        with MoeEpW4A8.from_model(model, **options, memory_policy=policy, combine_reduction="rank_bf16") as layer:
             layer.load_state_dict(masters)
             with pytest.raises(ValueError, match="identical expert shards"):
                 layer.make_replica_reducer(dist.group.WORLD)

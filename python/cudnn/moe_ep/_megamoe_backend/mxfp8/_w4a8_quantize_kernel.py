@@ -77,7 +77,7 @@ def _scale2(amax0: Float32, amax1: Float32):
     e1 = (b >> 8) & 255
     r0_bits = cutlass.select_(e0 == 254, Int32(0x00400000), cutlass.select_(e0 == 255, Int32(0), (254 - e0) << 23))
     r1_bits = cutlass.select_(e1 == 254, Int32(0x00400000), cutlass.select_(e1 == 255, Int32(0), (254 - e1) << 23))
-    return e0.to(Uint8), r0_bits.bitcast(Float32), e1.to(Uint8), r1_bits.bitcast(Float32)
+    return e0.to(Uint8), Int32(r0_bits).bitcast(Float32), e1.to(Uint8), Int32(r1_bits).bitcast(Float32)
 
 
 @cute.jit

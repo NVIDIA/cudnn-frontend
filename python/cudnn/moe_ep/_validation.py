@@ -385,8 +385,6 @@ def _validate_native_weight(
         ("payload", weight.payload),
         ("scale", weight.scale),
     ):
-        if tensor.is_neg():
-            raise ValueError(f"{name}.{field_name} must not be a negative view")
         if tensor.data_ptr() % 16:
             raise ValueError(f"{name}.{field_name} must be at least 16-byte aligned")
     if device is not None and weight.device != device:

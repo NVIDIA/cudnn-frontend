@@ -178,7 +178,8 @@ def validate_training_config(config: ResolvedMoeEpConfig) -> None:
         capacity.physical_recv_pool_rows >= 1 << 22 or capacity.training_required_padded_rows >= 1 << 22 or capacity.training_sf_pool_rows > 1 << 22
     ):
         raise NotImplementedError(
-            "MoeEp training backward rank input deduplication requires physical and padded receive capacity < 2**22 rows and SF capacity <= 2**22 rows, "
+            "MoeEp training backward rank input deduplication requires padded receive capacity < 2**22 rows, "
+            "physical rows < 2**22 and SF rows <= 2**22, "
             f"got physical={capacity.physical_recv_pool_rows}, padded={capacity.training_required_padded_rows}, sf={capacity.training_sf_pool_rows}"
         )
 

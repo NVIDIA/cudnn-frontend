@@ -19,6 +19,7 @@ from ......helpers.device_workspace import DeviceWorkspace
 from ......helpers.mxfp8_col_requant import Mxfp8ColRequant
 from ......helpers.smem_workspace import SmemWorkspace
 from ......helpers.topk_reduce import TopkReduce
+from ......helpers.training_dispatch import token_comm_dedup_mode
 from ......helpers.utils import ceil_div, round_up
 from ......quant_def import CombineFormat, QuantKind
 from ......communication.nvlink_domain.token_comm_deterministic import TokenCommDeterministic, resolve_receive_limit
@@ -762,9 +763,6 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         if dispatch_dtype not in ("mxfp8", "bf16"):
             raise ValueError(f"Unsupported MXFP8 dispatch dtype {dispatch_dtype!r}.")
         bf16_dispatch = dispatch_dtype == "bf16"
-        tc_input_dedup_mode = self.input_dedup_mode
-        if tc_input_dedup_mode == "rank" and not self.is_w4a8:
-            tc_input_dedup_mode = "unique_list"
         self.dispatch_warps = impl_desc.get("dispatch_warps", self.token_in_transfer_warp_count)
         if self.dispatch_warps != 4 and (self.dispatch_warps != 2 or not bf16_dispatch
                 or token_back_mode is not None or impl_desc.get("dispatch_clusters", 0)):
@@ -784,6 +782,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 "bf16_dispatch": bf16_dispatch,
             }
         )
+        tc_input_dedup_mode = token_comm_dedup_mode(self.input_dedup_mode, is_w4a8=quant_kind is QuantKind.mxfp4_mxfp8)
         tc_impl_desc = ImplDesc(
             {
                 "token_padding_block": token_padding_block,

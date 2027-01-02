@@ -18,7 +18,7 @@ from ......helpers.route_reset import ClearInvalidRoutes
 from ......helpers.smem_workspace import SmemWorkspace
 from ......helpers.ptx_helpers import nanosleep
 from ......helpers.topk_reduce import TopkReduce
-from ......helpers.training_dispatch import training_rank_mode
+from ......helpers.training_dispatch import token_comm_dedup_mode, training_rank_mode
 from ......helpers.training_fwd_batch_invariant import (
     StaticTrainingFwd,
     activation_suffix,
@@ -1086,12 +1086,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         dispatch_dtype = problem_desc.get("dispatch_dtype", "mxfp8")
         if dispatch_dtype not in ("mxfp8", "bf16"):
             raise ValueError(f"Unsupported MXFP8 dispatch dtype {dispatch_dtype!r}.")
-        rank_dispatch = self.input_dedup_mode == "rank"
-        tc_input_dedup_mode = (
-            ("rank" if quant_kind is QuantKind.mxfp4_mxfp8 else "unique_list")
-            if rank_dispatch
-            else "off"
-        )
+        tc_input_dedup_mode = token_comm_dedup_mode(self.input_dedup_mode, is_w4a8=quant_kind is QuantKind.mxfp4_mxfp8)
         tc_problem_desc = ProblemDesc(
             {
                 "world_size": world_size,

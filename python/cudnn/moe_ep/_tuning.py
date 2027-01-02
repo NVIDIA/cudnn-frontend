@@ -211,7 +211,7 @@ class MoeEpTuningConfig:
         object.__setattr__(self, "epi_flag_batch", (4, 2))
 
     @property
-    def _kernel_dgrad_optimization(self) -> Literal["baseline", "rolling", "ds3_ep4_pattern"]:
+    def _kernel_dgrad_optimization(self) -> Literal["baseline", "rolling", "ds3_ep4_pattern", "sm_specialized"]:
         """Keep the original internal preset name for cache and autotune compatibility."""
         return "ds3_ep4_pattern" if self.dgrad_optimization == "rank_dedup" else self.dgrad_optimization
 

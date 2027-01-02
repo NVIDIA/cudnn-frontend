@@ -11,7 +11,7 @@ from typing import Any
 
 import torch
 
-from ..._config import ResolvedMoeEpConfig, _fits_rank_dedup, _required_padded_rows
+from ..._config import ResolvedMoeEpConfig, _fits_rank_dedup
 from .._plan import PreparedResources
 from .._workspace import WorkspaceRequirements
 from ._adapter import Mxfp8LaunchInputs
@@ -232,15 +232,14 @@ def prepare_kernel(
         # Blackwell forward rolling phase-interleave bundle: deferred consumer
         # admission, M16 FC2 traversal, direct FC1/C stores for deeper A/B
         # pipelining (5x6), warpgroup register rebalance, and rank input dedup
-        # when the full padded routes fit and the pool meets the FE limits.
-        uncapped_recv = config.max_recv_size_per_rank
-        padded_rows = _required_padded_rows(uncapped_recv, experts_per_rank=config.num_experts, padding_block=config.token_padding_block)
-        sf_rows = _required_padded_rows(uncapped_recv, experts_per_rank=config.num_experts, padding_block=config.sf_padding_block)
+        # when all padded routes fit within the frontend limits.
+        capacity = resolved_config.receive_capacity
+        rows = capacity.physical_recv_pool_rows
         use_rank_dedup = (
             not config.batch_invariant
             and config.flag_batch == 1
-            and config.physical_recv_pool_size >= padded_rows
-            and _fits_rank_dedup(config.physical_recv_pool_size, sf_rows)
+            and rows >= capacity.training_required_padded_rows
+            and _fits_rank_dedup(rows, capacity.training_sf_pool_rows)
         )
         # A ring needs a bounded producer lead. Ring-bounded deferred admission
         # gates FC1 claims against the live FC2 claim counter (falling back to

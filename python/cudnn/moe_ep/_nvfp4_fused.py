@@ -1263,7 +1263,7 @@ class Nvfp4ForwardState:
             ids,
             prob,
             device=self.device,
-            validate_expert_ids=self.resolved.public_config.validation_mode == "strict",
+            validate_expert_ids=self.resolved.public_config.validation_mode != "trusted",
         )
         req_keys = ("output", "fc1_a", "fc1_sfa", "route_slots", "valid_route_counts", "expert_offsets", "activation_norms")
         if self.recompute_fc1:
