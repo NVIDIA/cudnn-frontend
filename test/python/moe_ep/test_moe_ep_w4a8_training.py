@@ -958,6 +958,39 @@ def test_w4a8_optimizer_reshard(monkeypatch, src_ep, dst_ep):
 
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
+def test_w4a8_recompute_shared_inputs():
+    device = _mxfp8_test_device(1, architectures=((10, 0), (10, 3)))
+    with MoeEpW4A8.from_model(_config(1).model, max_tokens_per_rank=8, device=device, memory_policy="balanced") as layer:
+        x = torch.rand(8, 512, device=device)
+        ids = torch.zeros(8, 1, device=device, dtype=torch.int32)
+        p = x.flatten()[:8, None]
+        layer(x, ids, p.clone()).sum().backward()
+        # A singleton expert axis may have zero stride in a contiguous buffer.
+        out = tuple(torch.empty_like(w).as_strided(w.shape, (0, *w.stride()[1:])) for w in layer.parameters())
+        with layer.accumulate_gradients(out=out):
+            layer(x, ids, p).sum().backward()
+        for result, w in zip(out, layer.parameters()):
+            torch.testing.assert_close(result, w.grad, rtol=0, atol=0)
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+def test_w4a8_grouped_backward_checks_later_inputs_before_writes():
+    device = _mxfp8_test_device(1, architectures=((10, 0), (10, 3)))
+    with MoeEpW4A8.from_model(_config().model, max_tokens_per_rank=8, device=device) as layer:
+        x = torch.rand(8, 512, device=device)
+        ids = torch.arange(2, dtype=torch.int32, device=device).repeat(8, 1)
+        out = tuple(torch.ones_like(w, dtype=torch.float32) for w in layer.parameters())
+        p = out[0].flatten()[:16].view(8, 2)
+        with layer.accumulate_gradients(out=out):
+            a, b = layer.forward_microbatches([(x, ids, p.clone()), (x, ids, p)])
+            with pytest.raises(ValueError, match="alias"):
+                (a + b).sum().backward()
+        assert all((g == 1).all() for g in out)
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
 @pytest.mark.parametrize("policy,precision", [("balanced", "fp32"), ("full", "fp32"), ("balanced", "bf16")])
 def test_w4a8_grouped_autograd(monkeypatch, policy, precision):
     device = _mxfp8_test_device(1, architectures=((10, 0), (10, 3)))

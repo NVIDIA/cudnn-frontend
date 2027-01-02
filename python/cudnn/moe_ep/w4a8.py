@@ -24,7 +24,7 @@ from ._types import (
     MoeEpW4A8Weights,
     MoeFormat,
 )
-from ._validation import validate_training_forward_state, validate_training_non_aliasing
+from ._validation import validate_readonly_against_outputs, validate_training_forward_state, validate_training_non_aliasing
 from ._w4a8_checkpoint import CANONICAL, CHECKPOINT_VERSION, NATIVE, convert_fc1, upgrade_legacy
 from ._w4a8_memory import MoeEpW4A8MemoryPlan, MoeEpW4A8MemoryPolicy, describe_memory, resolve_policy
 from .api import MoeEp
@@ -554,8 +554,8 @@ class MoeEpW4A8(torch.nn.Module):
 
         Enter after zero_grad(set_to_none=True) and exit before optimizer.step().
         The default publishes .grad on successful exit. Explicit BF16 or FP32
-        buffers are caller-owned and never assigned to .grad. Use accumulate=True
-        to add to initialized external buffers. Both forward and backward must
+        buffers must be disjoint from all inputs and are never assigned to .grad.
+        Use accumulate=True to add to initialized buffers. Forward and backward must
         run inside this scope. Use ordinary autograd for parameter hooks or grad().
         An in-place reducer runs once after a successful nonempty scope, before
         publication. It must order its work on the current stream. Until both
@@ -774,9 +774,17 @@ class _W4A8Function(torch.autograd.Function):
             raise RuntimeError("forward and backward must use the same accumulation scope")
         _, need_w1, need_w2, *needs = ctx.needs_input_grad
         with torch.cuda.device(layer._device):
-            gradients = window.buffers if window is not None else None
-            if gradients is None and (need_w1 or need_w2):
+            gradients = None
+            if window is not None:
+                # A write in the first batch must not overwrite any later input.
+                gradients = window.buffers
+                outputs = dict(dw1=gradients[0], dw2=gradients[1])
+                validate_training_non_aliasing(outputs)
+                validate_readonly_against_outputs({f"saved[{i}]": t for i, t in enumerate(saved)}, outputs)
+                validate_readonly_against_outputs({f"dy[{i}]": t for i, t in enumerate(grad_outputs)}, outputs)
+            elif need_w1 or need_w2:
                 gradients = torch.empty_like(layer.fc1_weight), torch.empty_like(layer.fc2_weight)
+            dest, layouts = layer._executor.wgrad_destinations(gradients)
             accumulate = window is not None and (window.accumulate or window.written)
             width = len(saved) // len(grad_outputs)
             if not layer.recompute_fc1:
@@ -790,7 +798,7 @@ class _W4A8Function(torch.autograd.Function):
             for i, dy in enumerate(grad_outputs):
                 idx, probs, *tensors = saved[i * width : (i + 1) * width]
                 dx, dp = layer._executor.backward(
-                    idx, probs, dy.contiguous(), tensors, layer._weights, gradients, accumulate, cold_start=local if i == 0 else None
+                    idx, probs, dy.contiguous(), tensors, layer._weights, dest, layouts, accumulate, cold_start=local if i == 0 else None
                 )
                 inputs.extend((dx.clone() if needs[3 * i] else None, None, dp.clone() if needs[3 * i + 2] else None))
                 accumulate = True

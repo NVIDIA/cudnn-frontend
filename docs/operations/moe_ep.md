@@ -884,7 +884,8 @@ bypasses the usual weight gradient return path. A fused BF16 accumulation
 can round differently from adding two BF16 tensors after GEMM.
 
 For framework-owned buffers, pass `out=(g1, g2)` in the same orientation as
-the masters. Both must be disjoint, contiguous, detached, 16-byte aligned
+the masters. Keep both disjoint from each other and all microbatch inputs.
+They must be contiguous, detached, 16-byte aligned
 and on the same device as the masters, both BF16 or both FP32. The framework
 owns zeroing, reduction and consumption. Explicit outputs are never assigned
 to `.grad`. Use `accumulate=True` to start from initialized values. Discard
@@ -1158,6 +1159,7 @@ One EP all-reduce of counts gives each GPU the same partition. Windows keep
 all choices of a token together. A CUDA Graph conditional loop processes
 additional windows without reading counts on the host. Backward reuses
 the partition and reruns dispatch and FC1 to rebuild the saved tensors.
+Windows can regroup the 32-token MXFP8 scale blocks used by WGrad.
 Only the first WGrad honors the caller's accumulation mode. Later windows
 add to the same destinations, which can change rounding, especially in BF16.
 Use NCCL and a CUDA runtime with conditional graph nodes. Warm each gradient

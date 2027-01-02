@@ -479,7 +479,7 @@ def test_w4a8_cuda_graph_capture_replay_discrete_weights_and_compile_cache():
 @pytest.mark.gpu_exclusive
 @pytest.mark.parametrize("combine_format", [MoeFormat.BF16, MoeFormat.MXFP8])
 def test_w4a8_moe_ep_forward_phase_interleave_parity_and_graph(combine_format):
-    """Blackwell W4A8 forward phase_interleave matches static output, feeds backward+WGrad, and replays under CUDA Graph.
+    """Blackwell W4A8 phase_interleave matches static output and replays forward and backward under CUDA Graph.
 
     Uses enough experts/hidden tiles (> resident cluster count) with epi_flag_batch=(4, 2)
     so deferred consumer admission must publish FC1 completions immediately before

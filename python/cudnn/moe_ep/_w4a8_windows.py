@@ -24,7 +24,7 @@ from ._types import (
     MoeEpTrainingSavedState,
     MoeEpTrainingWgradOutputs,
 )
-from ._validation import validate_training_expert_ids, validate_training_input, validate_training_non_aliasing, validate_training_wgrad_outputs
+from ._validation import validate_training_expert_ids, validate_training_input, validate_training_wgrad_outputs
 
 
 class RouteWindows:
@@ -493,18 +493,17 @@ class TrainingPlan:
             self._tail("forward", body)
             return self.result[: len(x)], (x, schedule)
 
-    def backward(self, idx, probs, dy, tensors, weights, gradients, accumulate, *, cold_start=None):
+    def wgrad_destinations(self, gradients):
+        if gradients is None:
+            return None, None
+        # Canonicalize singleton expert strides without copying the caller's buffers.
+        dest = MoeEpTrainingWgradOutputs(*(g.view(g.shape).mT for g in gradients))
+        return dest, validate_training_wgrad_outputs(self.state.resolved_config, dest, device=self.state.device)
+
+    def backward(self, idx, probs, dy, tensors, weights, dest, layouts, accumulate, *, cold_start=None):
         with torch.cuda.device(self.state.device):
             validate_training_input(self.state.resolved_config, "backward", dy, idx, probs, device=self.state.device, validate_expert_ids=False)
             saved = None if self.recompute else MoeEpTrainingSavedState(*tensors)
-            dest = layouts = None
-            if gradients is not None:
-                dest = MoeEpTrainingWgradOutputs(gradients[0].mT, gradients[1].mT)
-                layouts = validate_training_wgrad_outputs(self.state.resolved_config, dest, device=self.state.device)
-                validate_training_non_aliasing(
-                    dict(idx=idx, probs=probs, dw1=dest.fc1, dw2=dest.fc2, **({"x": tensors[0]} if self.recompute else saved._asdict()))
-                )
-                validate_training_non_aliasing(dict(dy=dy, dw1=dest.fc1, dw2=dest.fc2))
             if self.recompute:
                 self._stage(tensors[0], idx, probs)
             self._stage(dy, idx, probs, backward=True)
@@ -524,7 +523,7 @@ class TrainingPlan:
             dtype = None
             if dest is not None:
                 dtype = dest.fc1.dtype
-                for g, ptrs in zip(gradients, self.tables):
+                for g, ptrs in zip((dest.fc1, dest.fc2), self.tables):
                     torch.mul(self.expert, g.stride(0) * g.element_size(), out=ptrs)
                     ptrs.add_(g.data_ptr())
                 tail_dest = MoeEpTrainingDiscreteWgradOutputs(*self.tables, dtype)
