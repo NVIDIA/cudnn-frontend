@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import wraps
 import math
@@ -28,6 +29,7 @@ from ._w4a8_memory import MoeEpW4A8MemoryPlan, MoeEpW4A8MemoryPolicy, describe_m
 from .api import MoeEp
 
 _Result = TypeVar("_Result")
+_CAPTURE_LAYER = ContextVar("moe_ep_capture_layer", default=None)
 
 
 @dataclass
@@ -350,6 +352,9 @@ class MoeEpW4A8(torch.nn.Module):
             raise TypeError("master weights must share BF16 or FP32 dtype")
 
     def _prepare(self, shared):
+        register = _CAPTURE_LAYER.get()
+        if register is not None:
+            register(self)
         if self._device is not None:
             if self._closed:
                 raise RuntimeError("MoeEpW4A8 is closed")
@@ -615,20 +620,31 @@ class MoeEpW4A8(torch.nn.Module):
     def capture_step(self, step: Callable[[], _Result]) -> Callable[[], _Result]:
         """Capture a warmed step on the bound side stream and return a replay callable.
 
-        Keep inputs and optimizer state at fixed addresses. Replay returns
+        Warm up all participating W4A8 layers on the same stream. Keep
+        inputs and optimizer state at fixed addresses. Replay returns
         the same output objects each time. Copy results that must survive it.
         Call ``replay.reset()`` to release the CUDA Graph before freeing tensors.
         """
         self.prepare()
-        members = (self,) if self._peers is None else tuple(self._peers)
-        if self._stream == torch.cuda.default_stream(self._device) or any(member._weights is None for member in members):
-            raise RuntimeError("warm up the step on a non-default CUDA stream before capture")
-        self._check_graph_boundary()
-        for member in members:
+        members = {}
+
+        def storage(p):
+            return p.data_ptr(), p.shape, p.stride(), p.dtype
+
+        def register(layer):
+            if layer in members:
+                return
+            if layer._weights is None or layer._stream != self._stream or self._stream == torch.cuda.default_stream(self._device):
+                raise RuntimeError("warm up the step on a single non-default CUDA stream before capture")
+            members[layer] = tuple((p, storage(p)) for p in (layer.fc1_weight, layer.fc2_weight))
+
+        for member in (self,) if self._peers is None else self._peers:
+            register(member)
             member._check_graph_boundary()
-        params = tuple(p for member in members for p in (member.fc1_weight, member.fc2_weight))
-        signature = tuple((p.data_ptr(), p.shape, p.stride(), p.dtype) for p in params)
         graph = torch.cuda.CUDAGraph()
+        # A step can also call layers with independent workspaces. Retain
+        # their masters and invalidate their cached packs on every replay.
+        token = _CAPTURE_LAYER.set(register)
         try:
             with torch.cuda.device(self._device), torch.cuda.graph(graph, stream=self._stream):
                 outputs = step()
@@ -638,6 +654,7 @@ class MoeEpW4A8(torch.nn.Module):
             graph.reset()
             raise
         finally:
+            _CAPTURE_LAYER.reset(token)
             for member in members:
                 member.invalidate_weights()
 
@@ -647,17 +664,13 @@ class MoeEpW4A8(torch.nn.Module):
         def replay():
             self.prepare()
             self._check_graph_boundary()
-            for member in members:
-                if member._closed:
-                    raise RuntimeError("a shared layer was closed since capture")
-                member._check_graph_boundary()
             if reset_done:
                 raise RuntimeError("captured step was reset")
-            current_params = (p for member in members for p in (member.fc1_weight, member.fc2_weight))
-            for old, current, spec in zip(params, current_params, signature):
-                if old is not current or spec != (current.data_ptr(), current.shape, current.stride(), current.dtype):
-                    raise RuntimeError("master storage changed since capture")
-            for member in members:
+            for member, params in members.items():
+                member._check_graph_boundary()
+                for (old, spec), current in zip(params, (member.fc1_weight, member.fc2_weight)):
+                    if old is not current or spec != storage(current):
+                        raise RuntimeError("master storage changed since capture")
                 member.invalidate_weights()
             with torch.cuda.device(self._device):
                 graph.replay()

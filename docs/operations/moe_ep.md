@@ -1008,8 +1008,9 @@ with torch.cuda.stream(stream), cudnn.MoeEpW4A8.from_model(
 using graph-compatible operations. Python assignments such as attaching
 `.grad` occur once during capture. Include the optimizer update in the
 graph or explicitly consume the returned gradient buffers. The helper checks
-master storage identity and invalidates the eager cache after capture and
-on replay. Finish pending backwards first. Raw `torch.cuda.graph` users
+master storage identity and invalidates the eager caches of all W4A8 layers
+called by the step, including those with separate workspaces. Warm up all
+of them on the capture stream. Finish pending backwards first. Raw `torch.cuda.graph` users
 must manage replay ordering and invalidate cached weights after any updates
 that bypass version counters. Destroy graphs before releasing their resources.
 `close()` waits for the bound stream and closes the runtime collectively.

@@ -872,9 +872,11 @@ def test_w4a8_first_forward_preflight(torchrun_world, monkeypatch):
             assert layer(x, ids, p).shape == x.shape
 
 
-def test_w4a8_direct_training_preflight(torchrun_world):
+def test_w4a8_direct_training_preflight(torchrun_world, monkeypatch):
     """A rejected first call must leave every rank able to retry the same role."""
     from cudnn import MoeEp, MoeEpConfig, MoeEpModelConfig, MoeEpTrainingBackwardOutputs, MoeEpTrainingWgradOutputs
+    from cudnn.moe_ep import _autotune
+    from cudnn.moe_ep._megamoe_backend.mxfp8 import _training_execute
 
     world = torchrun_world
     if not world.supports_w4a8 or world.world_size < 2:
@@ -883,14 +885,39 @@ def test_w4a8_direct_training_preflight(torchrun_world):
     config = MoeEpConfig.for_w4a8_training(model, max_tokens_per_rank=8, ep_group=dist.group.WORLD)
     device = world.device
     with MoeEp(config) as op:
-        reqs = op.prepare_training(device=device, enable_inline_wgrad=True)
-        fwd, bwd = _allocate_stateless_training_outputs(reqs, device, op.training_symmetric_buffers())
         w1 = torch.zeros(4, 1024, 512, device=device)
         w2 = torch.zeros(4, 512, 512, device=device)
         weights = op.quantize_weights(w1, w2)
         x = torch.ones(8, 512, device=device, dtype=torch.bfloat16)
         ids = torch.arange(16, device=device, dtype=torch.int32).view(8, 2) % model.num_experts
         p = torch.full((8, 2), 0.5, device=device)
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("injected candidate failure")
+
+        def tune():
+            return op.autotune_training_backward(
+                x,
+                x,
+                ids,
+                p,
+                forward_weights=weights.forward,
+                backward_weights=weights.backward,
+                candidates=[config.training_backward_tuning],
+                warmup_iters=0,
+                timed_iters=1,
+            )
+
+        for module, name in ((_autotune, "allocate_training_outputs"), (_training_execute, "compile_backward_or_get")):
+            with monkeypatch.context() as patch:
+                if world.rank == 0:
+                    patch.setattr(module, name, fail)
+                with pytest.raises(RuntimeError, match="injected candidate failure"):
+                    tune()
+        assert tune().winner == config.training_backward_tuning
+
+        reqs = op.prepare_training(device=device, enable_inline_wgrad=True)
+        fwd, bwd = _allocate_stateless_training_outputs(reqs, device, op.training_symmetric_buffers())
         for rank in (0, 1):
             out = replace(fwd, fc1_sfa=fwd.fc1_sfa[:0]) if world.rank == rank else fwd
             with pytest.raises(ValueError if world.rank == rank else RuntimeError, match="fc1_sfa shape"):

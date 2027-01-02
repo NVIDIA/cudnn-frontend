@@ -589,6 +589,33 @@ def test_w4a8_fused_accumulation_and_capture(monkeypatch):
         replay()
 
 
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+def test_w4a8_capture_tracks_independent_layers():
+    device = _mxfp8_test_device(1, architectures=((10, 0), (10, 3)))
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    options = dict(model=_config(1, 128, 256).model, max_tokens_per_rank=1, device=device)
+    with torch.cuda.stream(stream), torch.no_grad(), MoeEpW4A8.from_model(**options) as a, MoeEpW4A8.from_model(**options) as b:
+        x = torch.ones(1, 128, dtype=torch.bfloat16, device=device)
+        batch = x, torch.zeros(1, 1, dtype=torch.int32, device=device), torch.ones(1, 1, device=device)
+        a(*batch)
+        b(*batch)
+
+        def step():
+            a(*batch)
+            b(*batch)
+            b.fc2_weight.zero_()
+
+        replay = a.capture_step(step)
+        assert b(*batch).count_nonzero() > 0
+        replay()
+        assert b(*batch).count_nonzero() == 0
+        b.close()
+        with pytest.raises(RuntimeError, match="reset"):
+            replay()
+
+
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("world", [8, 12, 16, 24, 32, 48, 64])
@@ -1220,6 +1247,16 @@ def test_w4a8_oversized_physical_pool():
     bad_rank_cfg = replace(big_cfg, training_backward_tuning=MoeEpTuningConfig(dgrad_optimization="ds3_ep4_pattern"))
     with pytest.raises(NotImplementedError, match="2\\*\\*22"):
         validate_training_config(resolve_moe_ep_config(bad_rank_cfg))
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_w4a8_quantize_grid_uses_128_row_tiles():
+    # FC1 has 2I rows. Check the last legal even tile count without allocating masters.
+    with MoeEp(_config(1, 128, 65534 * 64)) as op, pytest.raises(TypeError, match="fc1 must be BF16"):
+        op.quantize_weights(None, None)
+    with MoeEp(_config(1, 128, 65536 * 64)) as op, pytest.raises(ValueError, match="grid limits"):
+        op.quantize_weights(None, None)
 
 
 @pytest.mark.L0

@@ -56,6 +56,7 @@ class TorchSymmetricMemoryProvider:
         self.runtime = runtime
         self.preflight = preflight
         self.handle = None
+        self.published = False
 
     def allocate(self, nbytes: int, device: torch.device) -> torch.Tensor:
         with self.preflight("torch symmetric allocation"):
@@ -79,7 +80,8 @@ class TorchSymmetricMemoryProvider:
         if collective and self.runtime.world_size > 1 and self.runtime.group is not None and dist.is_available() and dist.is_initialized():
             with torch.cuda.device(self.runtime.device):
                 torch.cuda.synchronize(self.runtime.device)
-                dist.barrier(group=self.runtime.group)
+                if self.published:
+                    dist.barrier(group=self.runtime.group)
         # Retain the peer mappings with the slab on a failed close so the
         # caller can retry synchronization before releasing the allocation.
         self.handle = None

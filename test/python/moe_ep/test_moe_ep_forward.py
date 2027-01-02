@@ -2552,7 +2552,8 @@ def test_torch_symmetric_finalizer_skips_collective_close(monkeypatch, failed):
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
-def test_torch_symmetric_mapping_survives_failed_close(monkeypatch):
+@pytest.mark.parametrize("published", [False, True])
+def test_torch_symmetric_mapping_release(monkeypatch, published):
     from contextlib import nullcontext
     from unittest.mock import Mock
 
@@ -2561,6 +2562,7 @@ def test_torch_symmetric_mapping_survives_failed_close(monkeypatch):
     runtime = Mock(world_size=2, device=torch.device("cuda"))
     provider = TorchSymmetricMemoryProvider(runtime, preflight=nullcontext)
     provider.handle = handle = object()
+    provider.published = published
     monkeypatch.setattr(provider, "allocate", lambda *args: torch.empty(1, dtype=torch.uint8))
     monkeypatch.setattr(torch.cuda, "device", nullcontext)
     monkeypatch.setattr(torch.cuda, "synchronize", Mock())
@@ -2570,6 +2572,13 @@ def test_torch_symmetric_mapping_survives_failed_close(monkeypatch):
     monkeypatch.setattr(dist, "barrier", barrier)
     slab = SymmetricSlab(runtime, 1, provider=provider)
     slab.allocate_root()
+    if not published:
+        # A failed mapping exchange may leave a local zero in flight.
+        slab.close()
+        torch.cuda.synchronize.assert_called_once_with(runtime.device)
+        barrier.assert_not_called()
+        assert provider.handle is None
+        return
     with pytest.raises(RuntimeError, match="barrier failed"):
         slab.close()
     assert not slab.closed and provider.handle is handle

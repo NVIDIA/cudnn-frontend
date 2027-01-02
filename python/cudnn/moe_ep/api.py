@@ -1025,8 +1025,9 @@ class MoeEp:
                     with training_preflight(config, device=device, stage=f"{phase_name} candidate {index} backend creation"):
                         backend = _backend.create_backend(config, device)
                     phase = "training preparation"
-                    with torch.cuda.device(device):
+                    with torch.cuda.device(device), contextlib.ExitStack() as local:
                         training_state = backend.prepare_training()
+                        local.enter_context(training_preflight(config, device=device, stage="autotune forward preparation"))
                         requirements = training_state.public_requirements()
                         symmetric_buffers = training_state.public_symmetric_buffers()
                         forward_out, backward_out = allocate_training_outputs(
@@ -1083,7 +1084,7 @@ class MoeEp:
                         execution = training_state.views(token_count=token_count)
 
                         # Autotune owns a fresh private workspace that callers cannot alias.
-                        def run_forward():
+                        def run_forward(cold_start=None):
                             return launch_training_forward(
                                 training_state,
                                 execution,
@@ -1093,9 +1094,10 @@ class MoeEp:
                                 weights=forward_weights,
                                 out=forward_out,
                                 caller_tensors=None,
+                                cold_start=cold_start,
                             )
 
-                        def run_backward():
+                        def run_backward(cold_start=None):
                             assert grad_output is not None
                             assert backward_weights is not None
                             return launch_training_backward(
@@ -1112,18 +1114,18 @@ class MoeEp:
                                 expert_offsets=forward_out.expert_offsets,
                                 out=backward_out,
                                 caller_tensors=None,
+                                cold_start=cold_start,
                             )
 
-                        if phase_name == "training_forward":
-                            timed_call = run_forward
-                        else:
-                            # Backward treats forward-produced saved tensors as
-                            # immutable inputs. Generate them outside timing;
-                            # backward overwrites only its explicit outputs.
-                            run_forward()
-                            timed_call = run_backward
                         phase = "compile/prime"
-                        timed_call()
+                        # Each prime closes its local checks before accessing peers.
+                        # Keep both the saved-state producer and these exchanges out of timing.
+                        run_forward(local)
+                        timed_call = run_forward
+                        if phase_name == "training_backward":
+                            local.enter_context(training_preflight(config, device=device, stage="autotune backward preparation"))
+                            run_backward(local)
+                            timed_call = run_backward
                         phase = "warmup"
                         for _ in range(warmup_iters):
                             timed_call()

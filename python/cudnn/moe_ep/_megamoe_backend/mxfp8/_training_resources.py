@@ -758,14 +758,13 @@ class _Mxfp8TrainingState:
                     )
                 _runtime_debug("training-state.workspace-create.begin")
                 with preflight("training workspace layout"):
+                    provider = self._symmetric_provider
+                    if direct and runtime.world_size > 1:
+                        provider = TorchSymmetricMemoryProvider(runtime, preflight)
                     workspace = WorkspaceOwner(
                         self.requirements,
                         runtime,
-                        symmetric_provider=(
-                            TorchSymmetricMemoryProvider(runtime, lambda stage: training_preflight(self.resolved_config, device=self.device, stage=stage))
-                            if direct and runtime.world_size > 1
-                            else self._symmetric_provider
-                        ),
+                        symmetric_provider=provider,
                         local_provider=self._local_provider,
                     )
                 _runtime_debug(
@@ -826,6 +825,10 @@ class _Mxfp8TrainingState:
                     sync_error = exc
                 _exchange_status(store, self.resolved_config.topology, "stream synchronization", sync_error)
                 self.requires_teardown = False
+                if direct:
+                    # A failed setup can only have enqueued local initialization.
+                    # Never enter a device barrier to roll back a failed collective.
+                    provider.published = True
             _runtime_debug("training-state.prepare.end")
 
     def _flat_views(self, token_count: int) -> WorkspaceViews:

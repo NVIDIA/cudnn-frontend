@@ -3900,7 +3900,7 @@ torchrun --standalone --nproc-per-node=4 -m pytest -m L1 'moe_ep/test_moe_ep_com
 ### W4A8 MegaMoE training
 
 On NVIDIA B300 with Python 3.12, PyTorch 2.12.1, CUDA 13.0, cuDNN 9.20
-and CuTe DSL 4.8.0, 40 L0 GPU cases passed across shards. No stored
+and CuTe DSL 4.8.0, 41 L0 GPU cases passed across shards. No stored
 goldens changed. From `test/python`, the combined selection is
 
 ```bash

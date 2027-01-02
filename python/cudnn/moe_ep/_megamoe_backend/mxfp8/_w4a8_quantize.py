@@ -100,7 +100,7 @@ def quantize_weights(
     if not isinstance(fc1_layout, MoeEpFc1WeightLayout):
         raise TypeError("fc1_layout must be a MoeEpFc1WeightLayout")
     e, h, i = config.topology.experts_per_rank, cfg.model.hidden_size, cfg.model.intermediate_size
-    if h % 128 or i % 128 or e > 65535 or max(2 * i, h) // 32 > 65535:
+    if h % 128 or i % 128 or e > 65535 or max(2 * i, h) // 128 > 65535:
         raise ValueError("W4A8 requires H and I divisible by 128 and expert and tile counts within CUDA grid limits")
     for name, x, shape in (("fc1", fc1, (e, 2 * i, h)), ("fc2", fc2, (e, h, i))):
         if not isinstance(x, torch.Tensor) or x.dtype not in (torch.bfloat16, torch.float32):
