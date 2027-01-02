@@ -398,6 +398,7 @@ class TrainingPlan:
             self.scores,
             weights=weights.backward,
             out=slot.out,
+            caller_tensors=None,
             prepared=self.concurrent_backward if concurrent else None,
             prewarm=self.concurrent_backward if warm else None,
             **saved._asdict(),

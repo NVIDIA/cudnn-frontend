@@ -181,7 +181,7 @@ architecture:
   `"rolling"` keeps M1 traversal. `"rank_dedup"` (alias `"ds3_ep4_pattern"`)
   supports both BF16 and MXFP8 combine for MXFP8 E4M3 and W4A8
   (`MoeFormat.MXFP4_MXFP8`) on SM100 and SM103 when `intermediate_size <= 3840`
-  and full receive capacity fits within the 22-bit route fields. For
+  and the full receive pool meets the frontend's rank deduplication limits. For
   unsupported workloads, `prepare_training()` raises `NotImplementedError`.
 
 For example:
@@ -293,8 +293,8 @@ messages name:
   CUDA Graphs with mixed CGA at EP2, EP4, EP8, EP16 and EP32.
 - On Blackwell SM100 and SM103, `scheduling="phase_interleave"` requires
   `token_back_mode="epi_warps"`. Uncapped W4A8 training with the default
-  flag batch uses rank deduplication when the padded routes fit the
-  kernel's 22-bit field. Mixed-CGA launches are unavailable and FC2 bulk
+  flag batch uses rank deduplication when the full padded routes fit
+  and the pool meets the frontend limits. Mixed-CGA launches are unavailable and FC2 bulk
   stores require MXFP8 combine.
 
 The forward kernel is persistent: every launched CTA must be co-resident.
@@ -1853,8 +1853,8 @@ for the supported calls, dimensions and top-k placement.
   epilogue combine and defaults to no rank deduplication; enabling rank
   deduplication on Blackwell uses the `"rank_dedup"` preset (alias
   `"ds3_ep4_pattern"`), which supports BF16 and MXFP8 combine when
-  `intermediate_size <= 3840` and full receive capacity fits within the
-  22-bit route fields. Unsupported backward transport modes raise
+  `intermediate_size <= 3840` and the full receive pool meets the
+  frontend's rank deduplication limits. Unsupported backward transport modes raise
   `NotImplementedError`. Both targets support `training_wgrad` for MXFP8
   E4M3 operands via the Blackwell grouped WGrad kernel.
 - For W4A8 (`MoeFormat.MXFP4_MXFP8`), Blackwell SM100 and SM103 support
@@ -2117,10 +2117,9 @@ fit in 512 rows at block size 128. Counts of 129, 127, 128 and 128 require
 Batch invariance and rank input deduplication still require a pool that can
 hold the worst-case distribution.
 
-Rank deduplication requires `L = raw`. The quantized routing record
-stores the token row plus one and the zero-based scale row in separate
-22-bit fields. The required token rows must therefore be below `2**22`
-and scale rows at most `2**22`. The W4A8 preset checks these limits after
+Rank deduplication requires space for all padded routes. The frontend
+limits the physical receive pool to fewer than `2**22` token rows
+and at most `2**22` scale rows. The W4A8 preset checks these limits after
 per-expert padding. If they fail it disables deduplication while preserving
 the selected pool size and all routes. An explicitly requested incompatible
 rank-deduplicated profile is rejected.

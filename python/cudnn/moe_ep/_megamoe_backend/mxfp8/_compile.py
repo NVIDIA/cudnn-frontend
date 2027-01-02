@@ -198,7 +198,7 @@ def prepare_kernel(
         weight_storage_mode=config.weight_storage_mode,
         **(
             {"weight_dtype": weight_operand_dtype(config.operand_format), "bf16_swiglu_io": config.bf16_swiglu_io, "rank_bf16": config.rank_bf16}
-            if kernel_architecture.supports_w4a8
+            if config.operand_format._is_w4a8
             else {}
         ),
     )
@@ -232,12 +232,15 @@ def prepare_kernel(
         # Blackwell forward rolling phase-interleave bundle: deferred consumer
         # admission, M16 FC2 traversal, direct FC1/C stores for deeper A/B
         # pipelining (5x6), warpgroup register rebalance, and rank input dedup
-        # whenever the receive pool is uncapped within the 22-bit route field.
-        uncapped_recv = config.world_size * config.max_tokens_per_rank * config.top_k
+        # when the full padded routes fit and the pool meets the FE limits.
+        uncapped_recv = config.max_recv_size_per_rank
         padded_rows = _required_padded_rows(uncapped_recv, experts_per_rank=config.num_experts, padding_block=config.token_padding_block)
         sf_rows = _required_padded_rows(uncapped_recv, experts_per_rank=config.num_experts, padding_block=config.sf_padding_block)
         use_rank_dedup = (
-            not config.batch_invariant and config.flag_batch == 1 and config.max_recv_size_per_rank >= uncapped_recv and _fits_rank_dedup(padded_rows, sf_rows)
+            not config.batch_invariant
+            and config.flag_batch == 1
+            and config.physical_recv_pool_size >= padded_rows
+            and _fits_rank_dedup(config.physical_recv_pool_size, sf_rows)
         )
         # A ring needs a bounded producer lead. Ring-bounded deferred admission
         # gates FC1 claims against the live FC2 claim counter (falling back to

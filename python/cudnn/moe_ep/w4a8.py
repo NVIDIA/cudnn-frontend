@@ -674,6 +674,7 @@ class MoeEpW4A8(torch.nn.Module):
 class _W4A8Function(torch.autograd.Function):
     @staticmethod
     def forward(ctx, layer, w1, w2, *inputs):
+        ctx.set_materialize_grads(False)
         saved, outputs = [], []
         for offset in range(0, len(inputs), 3):
             x, ids, probs = inputs[offset : offset + 3]

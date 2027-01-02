@@ -32,7 +32,7 @@ documented in the parent backend `README.md`.
   `f9b20e5eb7b8fa8bb587e5a259038a4967d9a963c77dce41bb8d025cb64f341d`.
 - **Expected vendored Python files**: 238 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `d6c14117b51a9f6197494237662af1ee4ba86ecd54e86022d472fcce75c885ea`.
+  `b3ba1887c98170910c8852263dd5b9031e7dbf946d28c1c7a19f024953be1820`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
@@ -373,7 +373,8 @@ are included through import closure. This does not enable internode execution.
   write to the unwrapped `fc2_output` role. The scheduler forwards
   `fc2_m_group` and `ring_slots`, and lean `phase_interleave` validates
   `load_balance_counter.shape[0] >= 2`. WGrad column indices and dispatch
-  metadata stay logical. Retain this overlay until upstream supplies W4A8
+  metadata stay logical. W4A8 rank deduplication uses the same single-stage
+  rank dispatch as forward. Retain this overlay until upstream supplies W4A8
   and bounded DGrad with reader retirement.
 - `communication/nvlink_domain/token_comm_deterministic.py` admits the
   `mxfp4_mxfp8` quant kind (E4M3 activations with E8M0 block scales) for

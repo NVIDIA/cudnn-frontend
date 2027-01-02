@@ -1672,7 +1672,7 @@ def test_e5m2_operand_format_contract():
     with pytest.raises(ValueError, match="BF16 combine_format"):
         replace(base, data_path=replace(e5_data_path, combine_format=PublicFormat.MXFP8), batch_invariant=True)
     for field in ("combine_format", "output_format"):
-        with pytest.raises(ValueError, match="only as an operand_format"):
+        with pytest.raises(ValueError, match=f"MXFP8_E5M2 .*{field}"):
             replace(base.data_path, **{field: PublicFormat.MXFP8_E5M2})
 
     e4 = resolve_moe_ep_config(replace(base, batch_invariant=True))

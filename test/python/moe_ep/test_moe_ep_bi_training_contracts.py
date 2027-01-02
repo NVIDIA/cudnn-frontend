@@ -49,7 +49,7 @@ def test_bi_rejects_unsupported_sm107_compiler_before_occupancy_probe(monkeypatc
     from cudnn.frost import buffers
     from cudnn.moe_ep._megamoe_backend.mxfp8._compile import prepare_environment
 
-    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 7))
     monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: (12, 9))
     with pytest.raises(RuntimeError, match="SM107.*13.4.*12.9"):

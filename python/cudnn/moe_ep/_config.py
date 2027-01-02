@@ -470,8 +470,7 @@ def _required_padded_rows(
 
 
 def _fits_rank_dedup(padded_rows: int, sf_rows: int) -> bool:
-    # TokenCommDeterministic encodes pool_row + 1 and zero-based SF row
-    # separately. The 20-bit ready slot spans at least 128 token rows.
+    # Keep the frontend's conservative limits for pool_row + 1 and the zero-based SF row.
     return padded_rows < (1 << 22) and sf_rows <= (1 << 22)
 
 

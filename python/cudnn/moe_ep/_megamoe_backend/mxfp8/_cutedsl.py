@@ -48,7 +48,7 @@ def require_megamoe_cutedsl() -> None:
     if parsed is not None and parsed < MEGAMOE_CUTEDSL_MIN_VERSION:
         raise RuntimeError(f"MegaMoE kernels require nvidia-cutlass-dsl>=4.8.0, found {version}")
     if version is None and not _cutlass_installed():
-        raise RuntimeError("MegaMoE kernels require nvidia-cutlass-dsl>=4.8.0; cutlass is not installed")
+        raise RuntimeError("MegaMoE kernels require nvidia-cutlass-dsl>=4.8.0; no CUTLASS DSL is installed")
 
 
 def _installed_cutedsl_distributions() -> str:

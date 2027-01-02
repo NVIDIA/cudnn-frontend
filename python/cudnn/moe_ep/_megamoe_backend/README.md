@@ -92,10 +92,9 @@ backend even when its weights are MXFP8.
   consumer. Both paths passed tests at EP1, EP2, EP4, EP8 and EP16.
 - Blackwell backward uses epilogue combine. Rank deduplication uses the
   `"rank_dedup"` preset (alias `"ds3_ep4_pattern"`), supporting BF16 and
-  MXFP8 combine on SM100 and SM103 when `intermediate_size <= 3840` and full
-  receive capacity fits within the 22-bit route fields.
-- Rank input deduplication requires a full-topology receive pool and fewer
-  than `2**22` required padded rows.
+  MXFP8 combine on SM100 and SM103 when `intermediate_size <= 3840`.
+- For rank input deduplication, the frontend requires a receive pool that
+  fits all padded routes and contains fewer than `2**22` rows.
 - Forward `fc2_bulk_store` requires `hidden_size % 256 == 0`. Explicit
   depths are limited to 4 stages for BF16 combine or 2 for MXFP8 combine
   under `epi_warps`, and 8 under dispatch token-back. SM100 requires MXFP8

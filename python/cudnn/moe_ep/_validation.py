@@ -77,8 +77,10 @@ def _validate_strided(name: str, tensor: torch.Tensor) -> None:
 
 
 def _reject_neg_or_conj(name: str, tensor: torch.Tensor) -> None:
-    if tensor.is_neg() or tensor.is_conj():
-        raise ValueError(f"{name} must not have negative or conjugate view flags")
+    if tensor.is_neg():
+        raise ValueError(f"{name} must not be a negative view")
+    if tensor.is_conj():
+        raise ValueError(f"{name} must not be a conjugate view")
 
 
 def _is_training_mxfp8_scale_layout(tensor: torch.Tensor) -> bool:

@@ -762,6 +762,9 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         if dispatch_dtype not in ("mxfp8", "bf16"):
             raise ValueError(f"Unsupported MXFP8 dispatch dtype {dispatch_dtype!r}.")
         bf16_dispatch = dispatch_dtype == "bf16"
+        tc_input_dedup_mode = self.input_dedup_mode
+        if tc_input_dedup_mode == "rank" and not self.is_w4a8:
+            tc_input_dedup_mode = "unique_list"
         self.dispatch_warps = impl_desc.get("dispatch_warps", self.token_in_transfer_warp_count)
         if self.dispatch_warps != 4 and (self.dispatch_warps != 2 or not bf16_dispatch
                 or token_back_mode is not None or impl_desc.get("dispatch_clusters", 0)):
@@ -792,7 +795,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 "drop_on_overflow": drop_on_overflow,
                 "token_in_flag_batch": flag_batch,
                 "token_in_async_flags": impl_desc["token_in_async_flags"],
-                "input_dedup_mode": "unique_list" if self.input_dedup_mode == "rank" else self.input_dedup_mode,
+                "input_dedup_mode": tc_input_dedup_mode,
                 "dispatch_rows_per_warp": impl_desc.get("dispatch_rows_per_warp", 1),
                 "dispatch_tile_quant": impl_desc.get("dispatch_tile_quant", False),
                 "dedup_parallel_scales": impl_desc.get("dedup_parallel_scales", False),
@@ -803,7 +806,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 "dedup_defer_writes": impl_desc.get("dedup_defer_writes", False),
                 "packed_row_cvt": impl_desc.get("packed_row_cvt", False),
                 "dispatch_quant_chunk_elements": impl_desc.get("dispatch_quant_chunk_elements", 1280),
-                "dispatch_quant_stages": impl_desc.get("dispatch_quant_stages", 2 if bf16_dispatch or self.input_dedup_mode == "rank" else 1),
+                "dispatch_quant_stages": impl_desc.get("dispatch_quant_stages", 2 if bf16_dispatch or tc_input_dedup_mode == "unique_list" else 1),
                 "save_dispatch_bf16": bf16_dispatch and self.enable_grad_y2_col_quant,
                 "interleave_source_ranks": True,
                 "token_back_mode": token_back_mode,

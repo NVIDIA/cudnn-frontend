@@ -331,11 +331,12 @@ def test_w4a8_capacity_policy(monkeypatch, world, experts):
         return MoeEpW4A8.from_model(model, max_tokens_per_rank=4096, ep_group=group, capacity_factor=factor, device="meta")
 
     local = experts // world
+    raw_routes = world * 4096 * model.top_k
     for factor in (None, world, world + 0.5, 2.0, 1.25):
         with build(factor) as layer:
             routes = 4096 * model.top_k * min(world, factor or world)
             blocks = local + (int(routes) - local) // 128
-            expected_capacity = min(world * 4096 * model.top_k, (blocks - local + 1) * 128 + local - 1)
+            expected_capacity = min(raw_routes, (blocks - local + 1) * 128 + local - 1)
             assert layer.physical_recv_pool_rows == blocks * 128
             assert layer.receive_capacity == expected_capacity
             assert layer.fc1_weight.shape == (local, 4096, 7168)
@@ -348,7 +349,7 @@ def test_w4a8_capacity_policy(monkeypatch, world, experts):
             for build_config in (Mxfp8KernelConfig.for_training_forward, Mxfp8KernelConfig.for_training_backward):
                 config = build_config(resolved, launch_cluster_count=74)
                 assert (config.world_size, config.num_experts) == (world, local)
-                assert config.max_recv_size_per_rank == expected_capacity
+                assert config.max_recv_size_per_rank == raw_routes
                 assert config.physical_recv_pool_size == blocks * 128
                 other = replace(resolved, topology=replace(resolved.topology, ep_rank=0))
                 assert config == build_config(other, launch_cluster_count=74)
@@ -1166,11 +1167,11 @@ def test_w4a8_hardening_host_contracts(monkeypatch):
     bs_data = torch.zeros(4, 512, dtype=torch.float8_e4m3fn)
     bs_scale = torch.full((4, 16), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
     neg_bs = BlockScaledTensor(torch._neg_view(bs_data), bs_scale, MoeFormat.MXFP8, (4, 512), axis=1)
-    with pytest.raises(ValueError, match="negative or conjugate"):
+    with pytest.raises(ValueError, match="negative view"):
         validate_training_input(resolved, "activation", neg_bs, idx, probs, device=torch.device("cpu"))
     dw1 = torch.empty(4, 512, 1024, dtype=torch.bfloat16)
     dw2 = torch.empty(4, 512, 512, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="negative or conjugate"):
+    with pytest.raises(ValueError, match="negative view"):
         validate_training_wgrad_outputs(resolved, MoeEpTrainingWgradOutputs(torch._neg_view(dw1), dw2), device=torch.device("cpu"))
 
     # 9. validation_mode="async" rejects bad dtype/contiguity/device before _validate_expert_ids runs
