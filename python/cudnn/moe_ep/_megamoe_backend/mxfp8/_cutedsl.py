@@ -41,12 +41,14 @@ def _parse_version(version: str) -> tuple[int, int, int] | None:
 
 
 def require_megamoe_cutedsl() -> None:
-    """Reject public CUTLASS DSL wheels older than MegaMoE kernel support."""
+    """Reject missing or outdated CUTLASS DSL wheels for MegaMoE kernel support."""
 
     version = _public_cutedsl_version()
     parsed = None if version is None else _parse_version(version)
     if parsed is not None and parsed < MEGAMOE_CUTEDSL_MIN_VERSION:
         raise RuntimeError(f"MegaMoE kernels require nvidia-cutlass-dsl>=4.8.0, found {version}")
+    if version is None and not _cutlass_installed():
+        raise RuntimeError("MegaMoE kernels require nvidia-cutlass-dsl>=4.8.0; no CUTLASS DSL is installed")
 
 
 def _installed_cutedsl_distributions() -> str:

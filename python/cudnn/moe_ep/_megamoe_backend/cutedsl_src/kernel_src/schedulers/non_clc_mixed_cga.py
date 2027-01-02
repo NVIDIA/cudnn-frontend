@@ -18,6 +18,7 @@ from .work_id_claim import (
     GridStrideWorkIdState,
     broadcast_atomic_counter_ready,
     broadcast_atomic_counter_ready_or_claim,
+    claim_atomic_counter_ring_bounded_work_id,
     claim_work_id,
     early_exit_max_work_id,
     initialize_fixed_group_mixed_cga_work_id_state,
@@ -412,12 +413,35 @@ class NonClcMixedCgaSchedulerWorker:
         return ready
 
     @cute.jit
+    def claim_next_fc1_work_ring_bounded(
+        self,
+        ring_limit_params: Tuple[int, int, int, int],
+        fallback_to_fc2: bool = True,
+        consumer_block: Optional[Int32] = None,
+    ) -> Int32:
+        """Claim FC1 within the ring lead bound, falling back to FC2 or skipping."""
+        if cutlass.const_expr(self.work_id_mode != "atomic_counter"):
+            raise ValueError("ring-bounded work claiming requires atomic-counter work IDs.")
+        if cutlass.const_expr(self.config.is_mixed):
+            raise NotImplementedError("ring-bounded work claiming does not support fixed preferred/fallback groups.")
+        claimed_stream, claimed_work_id, self._work_id_state = claim_atomic_counter_ring_bounded_work_id(
+            self._work_id_state,
+            ring_limit_params=ring_limit_params,
+            fallback_to_fc2=fallback_to_fc2,
+            consumer_block=consumer_block,
+        )
+        self.claimed_stream_index = claimed_stream
+        return claimed_work_id
+
+    @cute.jit
     def cluster_uniform_counter_ready_or_claim(
         self,
         ready_counter_pointer: cute.Pointer,
         ready_threshold: Int32,
         claim_stream_index=0,
         ready_is_mask: bool = False,
+        ring_limit_params: Optional[Tuple[int, int, int, int]] = None,
+        consumer_block: Optional[Int32] = None,
     ) -> Tuple[Boolean, Int32]:
         """Probe readiness or claim one ID, uniformly across one cluster."""
         if cutlass.const_expr(self.work_id_mode != "atomic_counter"):
@@ -437,6 +461,8 @@ class NonClcMixedCgaSchedulerWorker:
                 ready_threshold,
                 atomic_counter_index=claim_stream_index,
                 ready_is_mask=ready_is_mask,
+                ring_limit_params=ring_limit_params,
+                consumer_block=consumer_block,
             )
         )
         self.claimed_stream_index = Int32(claim_stream_index)

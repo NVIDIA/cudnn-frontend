@@ -8,7 +8,7 @@ from __future__ import annotations
 import operator
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Tuple, Union
+from typing import NamedTuple, Tuple, Union
 
 import torch
 
@@ -24,18 +24,45 @@ class MoeFormat(str, Enum):
     NVFP4 = "nvfp4"
     MXFP4 = "mxfp4"
     FP32 = "fp32"
+    MXFP4_MXFP8 = "mxfp4_mxfp8"
 
     @property
     def _is_mxfp8(self) -> bool:
         return self in (MoeFormat.MXFP8, MoeFormat.MXFP8_E5M2)
 
     @property
+    def _is_mxfp4(self) -> bool:
+        return self is MoeFormat.MXFP4
+
+    @property
+    def _is_w4a8(self) -> bool:
+        return self is MoeFormat.MXFP4_MXFP8
+
+    @property
+    def _is_megamoe_operand(self) -> bool:
+        return self._is_mxfp8 or self._is_w4a8
+
+    @property
+    def _activation_format(self) -> "MoeFormat":
+        return MoeFormat.MXFP8 if self._is_w4a8 else self
+
+    @property
+    def _weight_format(self) -> "MoeFormat":
+        return MoeFormat.MXFP4 if self._is_w4a8 else self
+
+    @property
     def _mxfp8_dtype(self) -> torch.dtype:
-        if self is MoeFormat.MXFP8:
+        if self in (MoeFormat.MXFP8, MoeFormat.MXFP4_MXFP8):
             return torch.float8_e4m3fn
         if self is MoeFormat.MXFP8_E5M2:
             return torch.float8_e5m2
         raise ValueError(f"{self.value} is not an MXFP8 operand format")
+
+    @property
+    def _weight_payload_dtype(self) -> torch.dtype:
+        if self in (MoeFormat.MXFP4, MoeFormat.MXFP4_MXFP8):
+            return torch.uint8
+        return self._mxfp8_dtype
 
 
 def parse_format(value: Union[MoeFormat, str]) -> MoeFormat:
@@ -68,7 +95,7 @@ def _block_scaled_representation(
     logical_shape: Tuple[int, ...],
     axis: int,
 ) -> tuple[Tuple[int, ...], Tuple[int, ...], torch.dtype, torch.dtype]:
-    if fmt in (MoeFormat.BF16, MoeFormat.FP32):
+    if fmt in (MoeFormat.BF16, MoeFormat.FP32, MoeFormat.MXFP4_MXFP8):
         raise ValueError("BlockScaledTensor only represents mxfp8, nvfp4 or mxfp4")
     logical_extent = logical_shape[axis]
     block_size = 16 if fmt is MoeFormat.NVFP4 else 32
@@ -81,7 +108,7 @@ def _block_scaled_representation(
     e4m3_dtype = getattr(torch, "float8_e4m3fn", None)
     if e4m3_dtype is None:
         raise RuntimeError("this PyTorch build does not provide torch.float8_e4m3fn")
-    if fmt is not MoeFormat.NVFP4:
+    if fmt._is_mxfp8 or fmt._is_mxfp4:
         scale_dtype = getattr(torch, "float8_e8m0fnu", None)
         if scale_dtype is None:
             raise RuntimeError("this PyTorch build does not provide torch.float8_e8m0fnu")
@@ -123,7 +150,7 @@ class BlockScaledTensor:
         if not isinstance(self.scale, torch.Tensor):
             raise ValueError(f"scale must be a torch.Tensor, got {type(self.scale).__name__}")
         fmt = parse_format(self.format)
-        if fmt in (MoeFormat.BF16, MoeFormat.FP32):
+        if fmt in (MoeFormat.BF16, MoeFormat.FP32, MoeFormat.MXFP4_MXFP8):
             raise ValueError("BlockScaledTensor only represents mxfp8, nvfp4 or mxfp4")
         if self.data.device != self.scale.device:
             raise ValueError(f"data device {self.data.device} does not match " f"scale device {self.scale.device}")
@@ -226,7 +253,7 @@ class BlockScaledTensor:
 
 
 class MoeEpNativeWeightLayout(str, Enum):
-    """Versioned kernel-native MXFP8 weight layouts."""
+    """Versioned kernel-native MXFP8 and W4A8 weight layouts."""
 
     FORWARD_FC1_GATE_UP_INTERLEAVED_32_V1 = "mxfp8.forward_fc1.gate_up_interleaved_32.blocked_sf.v1"
     FORWARD_FC2_K_MAJOR_V1 = "mxfp8.forward_fc2.k_major.blocked_sf.v1"
@@ -234,6 +261,10 @@ class MoeEpNativeWeightLayout(str, Enum):
     BACKWARD_W1_TRANSPOSE_GATE_UP_INTERLEAVED_32_V1 = "mxfp8.backward_w1_transpose.gate_up_interleaved_32.blocked_sf.v1"
     BACKWARD_W2_DGRAD_NK_ROW_MAJOR_V1 = "mxfp8.backward_w2_dgrad.nk_row_major.blocked_sf.v1"
     BACKWARD_W1_DGRAD_GATE_UP_INTERLEAVED_32_NK_ROW_MAJOR_V1 = "mxfp8.backward_w1_dgrad.gate_up_interleaved_32.nk_row_major.blocked_sf.v1"
+    FORWARD_FC1_W4A8_GATE_UP_INTERLEAVED_32_V1 = "mxfp4_mxfp8.forward_fc1.gate_up_interleaved_32.k_major.blocked_sf.v1"
+    FORWARD_FC2_W4A8_K_MAJOR_V1 = "mxfp4_mxfp8.forward_fc2.k_major.blocked_sf.v1"
+    BACKWARD_W2_W4A8_DGRAD_NK_ROW_MAJOR_V1 = "mxfp4_mxfp8.backward_w2_dgrad.nk_row_major.blocked_sf.v1"
+    BACKWARD_W1_W4A8_DGRAD_GATE_UP_INTERLEAVED_32_NK_ROW_MAJOR_V1 = "mxfp4_mxfp8.backward_w1_dgrad.gate_up_interleaved_32.nk_row_major.blocked_sf.v1"
 
 
 class MoeEpNativeWeightStorageMode(str, Enum):
@@ -259,7 +290,7 @@ def parse_native_weight_storage_mode(
 
 @dataclass(frozen=True)
 class MoeEpForwardWeights:
-    """Logical weights for MXFP8 packing or direct BF16 forward.
+    """Logical weights for MXFP8 or MXFP4 packing or direct BF16 forward.
 
     FC1 contains gate then up, or a single projection for BF16 pointwise experts.
     """
@@ -270,7 +301,7 @@ class MoeEpForwardWeights:
 
 @dataclass(frozen=True)
 class MoeEpBackwardWeights:
-    """Logical gate-then-up MXFP8 transpose sources for the fallback packer."""
+    """Logical MXFP8 or MXFP4 transposes for DGrad packing, with gate then up in FC1."""
 
     w2_transpose: BlockScaledTensor
     w1_transpose: BlockScaledTensor
@@ -278,7 +309,7 @@ class MoeEpBackwardWeights:
 
 @dataclass(frozen=True)
 class MoeEpNativeWeight:
-    """One kernel-executable payload plus Rubin blocked/interleaved scales."""
+    """One kernel-native payload and its blocked scales in the layout specified by layout_id."""
 
     payload: torch.Tensor
     scale: torch.Tensor
@@ -320,6 +351,14 @@ class MoeEpNativeBackwardWeights:
 
 
 @dataclass(frozen=True)
+class MoeEpW4A8Weights:
+    """Native forward and dgrad weights generated from the same master tensors."""
+
+    forward: MoeEpNativeForwardWeights
+    backward: MoeEpNativeBackwardWeights
+
+
+@dataclass(frozen=True)
 class MoeEpNativeDiscreteWeight:
     """Device pointer arrays for one independently allocated expert weight."""
 
@@ -329,8 +368,8 @@ class MoeEpNativeDiscreteWeight:
     operand_format: MoeFormat = MoeFormat.MXFP8
 
     def __post_init__(self) -> None:
-        if not isinstance(self.operand_format, MoeFormat) or not self.operand_format._is_mxfp8:
-            raise ValueError("operand_format must be MXFP8 or MXFP8_E5M2")
+        if not isinstance(self.operand_format, MoeFormat) or not self.operand_format._is_megamoe_operand:
+            raise ValueError("operand_format must be MXFP8, MXFP8_E5M2, or MXFP4_MXFP8")
         if not isinstance(self.payload_ptrs, torch.Tensor):
             raise TypeError("payload_ptrs must be a torch.Tensor, " f"got {type(self.payload_ptrs).__name__}")
         if not isinstance(self.scale_ptrs, torch.Tensor):
@@ -383,6 +422,16 @@ class MoeEpBackwardWeightStaging:
     w2_transpose_scale: torch.Tensor
     w1_transpose_payload: torch.Tensor
     w1_transpose_scale: torch.Tensor
+
+
+class MoeEpTrainingSavedState(NamedTuple):
+    """Borrowed forward tensors needed by backward and its WGrad consumer."""
+
+    fc1_preact: torch.Tensor
+    fc1_a: torch.Tensor
+    fc1_sfa: torch.Tensor
+    valid_route_counts: torch.Tensor
+    expert_offsets: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -839,6 +888,12 @@ class MoeEpTrainingForwardOutputs:
     shared_fc1_sfa: torch.Tensor | None = None
     shared_output: torch.Tensor | None = None
 
+    def saved_state(self) -> MoeEpTrainingSavedState:
+        """Bundle the saved operands without retaining the borrowed symmetric output."""
+        if self.fc1_preact is None or self.fc1_a is None or self.fc1_sfa is None or self.valid_route_counts is None or self.expert_offsets is None:
+            raise ValueError("all five forward state tensors are required")
+        return MoeEpTrainingSavedState(self.fc1_preact, self.fc1_a, self.fc1_sfa, self.valid_route_counts, self.expert_offsets)
+
 
 @dataclass(frozen=True)
 class MoeEpTrainingBackwardOutputs:
@@ -846,10 +901,11 @@ class MoeEpTrainingBackwardOutputs:
 
     For ``MoeFormat.NVFP4``, full deferred-WGrad execution supplies all fields (including
     ``fc1_wgrad_a``, ``fc1_wgrad_sfa``, and optional ``wgrad_expert_offsets`` /
-    ``wgrad_valid_route_counts``). For inline WGrad (``training_backward(..., dw1=..., dw2=...)``),
-    callers may pass a minimal bundle supplying only ``grad_activation`` and ``dprob``
-    (leaving all WGrad operand fields ``None``) so inline WGrad writes directly into internal
-    grouped operands without allocating duplicate public WGrad buffers.
+    ``wgrad_valid_route_counts``). For inline WGrad (``training_backward(..., dw1=..., dw2=...)``
+    or ``training_backward_with_wgrad``), callers may pass a minimal bundle supplying only
+    ``grad_activation`` and ``dprob`` (leaving all WGrad operand fields ``None``) so inline
+    WGrad writes directly into internal grouped operands without allocating duplicate public
+    WGrad buffers.
     """
 
     grad_activation: torch.Tensor | None = None
@@ -977,8 +1033,10 @@ __all__ = [
     "MoeEpTrainingBackwardOutputs",
     "MoeEpTrainingDiscreteWgradOutputs",
     "MoeEpTrainingForwardOutputs",
+    "MoeEpTrainingSavedState",
     "MoeEpTrainingWgradOperands",
     "MoeEpTrainingWgradOutputs",
+    "MoeEpW4A8Weights",
     "MoeEpWgradLayout",
     "MoeFormat",
     "MoeTensor",

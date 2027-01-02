@@ -18,7 +18,7 @@ from ......helpers.route_reset import ClearInvalidRoutes
 from ......helpers.smem_workspace import SmemWorkspace
 from ......helpers.ptx_helpers import nanosleep
 from ......helpers.topk_reduce import TopkReduce
-from ......helpers.training_dispatch import training_rank_mode
+from ......helpers.training_dispatch import token_comm_dedup_mode, training_rank_mode
 from ......helpers.training_fwd_batch_invariant import (
     StaticTrainingFwd,
     activation_suffix,
@@ -38,7 +38,11 @@ from .x_columns import issue_column_slice, save_column_tile
 
 
 _AB_DTYPE_TO_QUANT_KIND = {cutlass.Float8E4M3FN: QuantKind.mxfp8_e4m3, cutlass.Float8E5M2: QuantKind.mxfp8_e5m2}
-_QUANT_KIND_TO_AB_DTYPE = {str(k): d for d, k in _AB_DTYPE_TO_QUANT_KIND.items()}
+_QUANT_KIND_TO_DTYPES = {
+    str(QuantKind.mxfp8_e4m3): (cutlass.Float8E4M3FN, cutlass.Float8E4M3FN),
+    str(QuantKind.mxfp8_e5m2): (cutlass.Float8E5M2, cutlass.Float8E5M2),
+    str(QuantKind.mxfp4_mxfp8): (cutlass.Float8E4M3FN, cutlass.Float4E2M1FN),
+}
 
 # TVM-FFI export symbol for the AOT-compiled callable (consumed by ``tester.compiler``).
 _aot_symbol_prefix = "blackwell_mega_moe_glu_mxfp8_aot"
@@ -48,6 +52,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
     """Multi-rank MegaMoE wrapper around the lean mxfp8 GLU FC12 kernel."""
 
     topk_reduce_counter_region = "blackwell.glu_mxfp8.mega.topk_reduce_counters"
+    backward_state_region = "blackwell.glu_mxfp8.mega.backward_state"
     fc1_output_region = "blackwell.glu_mxfp8.mega.fc1_output"
     fc1_output_sf_region = "blackwell.glu_mxfp8.mega.fc1_output_sf"
     fc1_done_counter_region = "blackwell.glu_mxfp8.mega.fc1_done_counter"
@@ -79,6 +84,8 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             # Physical receive-pool rows P; selects the physical capacity mode.
             "data_token_capacity": OptionalRequirement(Optional[int]),
             "gate_up_clamp": Optional[float],
+            "bf16_swiglu_io": OptionalRequirement(bool),
+            "rank_bf16": OptionalRequirement(bool),
             "batch_invariant": OptionalRequirement(bool),
             "apply_topk_at_fc1": OptionalRequirement(bool),
             "legacy_activation": OptionalRequirement(bool),
@@ -184,6 +191,16 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             "dispatch_quant_chunk_elements": OptionalRequirement(int),
             "col_quant_num_ctas": OptionalRequirement(int),
             "weight_storage_mode": OptionalRequirement(str),
+            "phase_interleave_prologue_tiles": OptionalRequirement(Optional[int]),
+            "phase_interleave_defer_consumers_until_full": OptionalRequirement(bool),
+            "phase_interleave_fuse_ready_probe_and_producer_claim": OptionalRequirement(bool),
+            "fc2_m_group": OptionalRequirement(int),
+            "token_in_async_flags": OptionalRequirement(bool),
+            "epi_reg_cnt": OptionalRequirement(Optional[int]),
+            "task_reg_cnt": OptionalRequirement(int),
+            "backward_state_bytes": OptionalRequirement(int),
+            "ring_slots": OptionalRequirement(int),
+            "fc1_pass": OptionalRequirement(str),
         }
 
     def name(self) -> str:
@@ -266,7 +283,11 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             + (f"_inputdedup_{self.token_comm.input_dedup_mode}" if self.token_comm.input_dedup_mode != "off" else "")
             + activation_suffix(self.activation_variant)
             + ("_persistent" if self.topk_reduce_persistent else "")
-            + ("_phase" if self.schedule_mode == "phase_interleave" else "")
+            + ("_bf16swiglu" if self.bf16_swiglu_io else "")
+            + ("_rankbf16" if self.rank_bf16 else "")
+            + (f"_{self.fc1_pass}" if self.fc1_pass != "save" else "")
+            + (f"_ring{self.ring_slots}" if self.ring_slots else "")
+            + (f"_bwdstate{self.backward_state_bytes}" if self.backward_state_bytes else "")
             + ("_stgfc11" if self.use_stg_fc1 else "")
             + ("_stgfc1c1" if self.use_stg_fc1_c else "")
             + ("" if self.gate_up_interleaved else "_gusplit")
@@ -276,6 +297,17 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             + ("_skiptopk" if self.skip_topk_reduce else "")
             + ("_clearcoltail1" if self.enable_col_quant else "")
             + (f"_lb{self.load_balance_mode}" if self.load_balance_mode != "static" else "")
+            + (
+                f"_sched{self.schedule_mode}"
+                f"_pro{self.phase_interleave_prologue_tiles}"
+                f"_defer{int(self.phase_interleave_defer_consumers_until_full)}"
+                f"_fuse{int(self.phase_interleave_fuse_ready_probe_and_producer_claim)}"
+                f"_mgrp{self.fc2_m_group}"
+                if self.schedule_mode != "grouped"
+                else ""
+            )
+            + ("_asyncflag" if self.token_in_async_flags else "")
+            + (f"_reg{self.epi_reg_cnt}x{self.task_reg_cnt}" if self.epi_reg_cnt is not None else "")
         )
 
     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
@@ -320,13 +352,22 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 Int64, 0, AddressSpace.gmem, assumed_align=8
             )
         else:
-            fc1_weight_arg = fake_tensor(
-                self.ab_dtype,
-                (experts, hidden, intermediate_gateup),
-                (2, 0, 1),
-                {0, 2},
-                16,
-            )
+            if self.is_w4a8:
+                fc1_weight_arg = fake_tensor(
+                    cutlass.Uint8,
+                    (experts, intermediate_gateup, hidden // 2),
+                    (2, 1, 0),
+                    {0, 1},
+                    16,
+                )
+            else:
+                fc1_weight_arg = fake_tensor(
+                    self.ab_dtype,
+                    (experts, hidden, intermediate_gateup),
+                    (2, 0, 1),
+                    {0, 2},
+                    16,
+                )
             fc1_weight_sf_arg = fake_tensor(
                 weight_sf_dtype,
                 (experts, fc1_weight_sf_columns),
@@ -334,13 +375,22 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 {0},
                 16,
             )
-            fc2_weight_arg = fake_tensor(
-                self.ab_dtype,
-                (experts, intermediate_downproj, hidden),
-                (2, 0, 1),
-                {0, 2},
-                16,
-            )
+            if self.is_w4a8:
+                fc2_weight_arg = fake_tensor(
+                    cutlass.Uint8,
+                    (experts, hidden, intermediate_downproj // 2),
+                    (2, 1, 0),
+                    {0, 1},
+                    16,
+                )
+            else:
+                fc2_weight_arg = fake_tensor(
+                    self.ab_dtype,
+                    (experts, intermediate_downproj, hidden),
+                    (2, 0, 1),
+                    {0, 2},
+                    16,
+                )
             fc2_weight_sf_arg = fake_tensor(
                 weight_sf_dtype,
                 (experts, fc2_weight_sf_columns),
@@ -381,7 +431,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         else:
             fake_arguments["fc1_c"] = None
 
-        if self.enable_col_quant:
+        if self.enable_col_quant and self.fc1_pass != "checkpoint":
             # Local integration ABI: col_quant_data is contiguous (token, hidden);
             # col_quant_sf is flat concat_e [hidden_atom][token_atom] E8M0 bytes.
             fake_arguments["col_quant_data"] = fake_tensor(
@@ -536,6 +586,19 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         swiglu_beta: Optional[float] = None,
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
+        weight_dtype: Optional[Type[cutlass.Numeric]] = None,
+        phase_interleave_prologue_tiles: Optional[int] = None,
+        phase_interleave_defer_consumers_until_full: bool = False,
+        phase_interleave_fuse_ready_probe_and_producer_claim: bool = False,
+        fc2_m_group: int = 1,
+        token_in_async_flags: bool = False,
+        epi_reg_cnt: Optional[int] = None,
+        task_reg_cnt: int = 72,
+        backward_state_bytes: int = 0,
+        ring_slots: int = 0,
+        fc1_pass: str = "save",
+        bf16_swiglu_io: bool = False,
+        rank_bf16: bool = False,
     ) -> "Sm100MegaMoEMxfp8GluKernel":
         """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature.
 
@@ -549,8 +612,15 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             raise NotImplementedError("Sm100MegaMoEMxfp8GluKernel requires a static_expert_shape.")
         if hidden != static_expert_shape[2]:
             raise ValueError(f"hidden ({hidden}) must equal static_expert_shape[2] ({static_expert_shape[2]}).")
-        if ab_dtype not in _AB_DTYPE_TO_QUANT_KIND:
-            raise ValueError(f"ab_dtype {ab_dtype} has no mxfp8 QuantKind.")
+        resolved_weight_dtype = ab_dtype if weight_dtype is None else weight_dtype
+        if resolved_weight_dtype is cutlass.Float4E2M1FN:
+            if ab_dtype is not cutlass.Float8E4M3FN:
+                raise ValueError(f"W4A8 forward requires ab_dtype=Float8E4M3FN, got {ab_dtype}.")
+            quant_kind = QuantKind.mxfp4_mxfp8
+        elif resolved_weight_dtype is ab_dtype and ab_dtype in _AB_DTYPE_TO_QUANT_KIND:
+            quant_kind = _AB_DTYPE_TO_QUANT_KIND[ab_dtype]
+        else:
+            raise ValueError(f"Unsupported (ab_dtype={ab_dtype}, weight_dtype={resolved_weight_dtype}) pairing.")
         num_experts_per_rank, intermediate_gateup, _hidden = static_expert_shape
         combine_format = CombineFormat.parse("bf16" if combine_format is None else str(combine_format))
         problem_desc = ProblemDesc(
@@ -558,7 +628,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 "expert_count": world_size * num_experts_per_rank,
                 "intermediate_gateup_size": intermediate_gateup,
                 "hidden_size": hidden,
-                "quant_kind": str(_AB_DTYPE_TO_QUANT_KIND[ab_dtype]),
+                "quant_kind": str(quant_kind),
                 "combine_format": combine_format,
                 "world_size": world_size,
                 "local_rank": local_rank,
@@ -574,6 +644,8 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 **({"data_token_capacity": data_token_capacity} if data_token_capacity is not None else {}),
                 "gate_up_clamp": gate_up_clamp,
                 "dispatch_dtype": dispatch_dtype,
+                "bf16_swiglu_io": bf16_swiglu_io,
+                "rank_bf16": rank_bf16,
                 "batch_invariant": batch_invariant,
                 "apply_topk_at_fc1": apply_topk_at_fc1,
                 "swiglu_alpha": swiglu_alpha,
@@ -686,6 +758,27 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                     if enable_col_quant
                     else {}
                 ),
+                **(
+                    {"phase_interleave_prologue_tiles": phase_interleave_prologue_tiles}
+                    if phase_interleave_prologue_tiles is not None
+                    else {}
+                ),
+                **(
+                    {"phase_interleave_defer_consumers_until_full": True}
+                    if phase_interleave_defer_consumers_until_full
+                    else {}
+                ),
+                **(
+                    {"phase_interleave_fuse_ready_probe_and_producer_claim": True}
+                    if phase_interleave_fuse_ready_probe_and_producer_claim
+                    else {}
+                ),
+                **({"fc2_m_group": fc2_m_group} if fc2_m_group != 1 else {}),
+                **({"token_in_async_flags": True} if token_in_async_flags else {}),
+                "ring_slots": ring_slots,
+                "fc1_pass": fc1_pass,
+                **({"backward_state_bytes": backward_state_bytes} if backward_state_bytes else {}),
+                **({"epi_reg_cnt": epi_reg_cnt, "task_reg_cnt": task_reg_cnt} if epi_reg_cnt is not None else {}),
             }
         )
         return cls(problem_desc, impl_desc)
@@ -714,7 +807,9 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         gate_up_clamp = problem_desc["gate_up_clamp"]
         combine_format = problem_desc["combine_format"]
         _quant_kind = problem_desc["quant_kind"]
-        ab_dtype = _QUANT_KIND_TO_AB_DTYPE[_quant_kind]
+        if _quant_kind not in _QUANT_KIND_TO_DTYPES:
+            raise ValueError(f"Unsupported quant_kind {_quant_kind!r} for Blackwell GLU.")
+        ab_dtype, weight_dtype = _QUANT_KIND_TO_DTYPES[_quant_kind]
         static_expert_shape = (
             problem_desc["expert_count"] // world_size,
             problem_desc["intermediate_gateup_size"],
@@ -725,9 +820,8 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         cluster_shape_mnk = impl_desc["cluster_shape_mnk"]
         use_2cta_instrs = impl_desc["use_2cta_instrs"]
         group_hint = impl_desc["group_hint"]
-        self.schedule_mode = impl_desc.get("schedule_mode", "grouped")
-        if not self.batch_invariant and self.schedule_mode != "grouped":
-            raise ValueError("Blackwell MXFP8 phase_interleave requires batch_invariant=True.")
+        schedule_mode = impl_desc.get("schedule_mode") or "grouped"
+        self.schedule_mode = schedule_mode
         token_padding_block = impl_desc["token_padding_block"]
         sf_padding_block = impl_desc["sf_padding_block"]
         load_balance_mode = impl_desc["load_balance_mode"]
@@ -742,9 +836,12 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         token_back_mode = impl_desc["token_back_mode"]
         epi_flag_batch = impl_desc["epi_flag_batch"]
         flag_batch = impl_desc["flag_batch"]
-        generate_c = impl_desc["generate_c"]
+        self.fc1_pass = impl_desc.get("fc1_pass") or "save"
+        if self.fc1_pass != "save" and (self.fc1_pass not in ("checkpoint", "recompute") or impl_desc.get("schedule_mode") != "phase_interleave"):
+            raise ValueError("FC1 checkpointing requires phase_interleave")
+        generate_c = impl_desc["generate_c"] and self.fc1_pass != "checkpoint"
         use_stg_fc1 = impl_desc["use_stg_fc1"]
-        use_stg_fc1_c = bool(impl_desc.get("use_stg_fc1_c") or False)
+        use_stg_fc1_c = generate_c and bool(impl_desc.get("use_stg_fc1_c") or False)
         act_func = impl_desc["act_func"]
         fc2_use_bulk = impl_desc["fc2_use_bulk"]
         self.fc2_share_epilogue_smem = impl_desc.get("fc2_share_epilogue_smem", False)
@@ -813,12 +910,30 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         self.x_column_tile_width = impl_desc.get("x_column_tile_width", 0)
         self.x_column_stages = impl_desc.get("x_column_stages", 0)
         self._col_quant_num_ctas = int(impl_desc.get("col_quant_num_ctas") or -1)
+        phase_interleave_prologue_tiles = impl_desc.get("phase_interleave_prologue_tiles")
+        phase_interleave_defer_consumers_until_full = bool(
+            impl_desc.get("phase_interleave_defer_consumers_until_full") or False
+        )
+        phase_interleave_fuse_ready_probe_and_producer_claim = bool(
+            impl_desc.get("phase_interleave_fuse_ready_probe_and_producer_claim") or False
+        )
+        fc2_m_group = int(impl_desc.get("fc2_m_group") or 1)
+        input_dedup_mode = training_rank_mode(impl_desc.get("input_dedup_mode") or "off")
+        token_in_async_flags = bool(impl_desc.get("token_in_async_flags") or False)
+        epi_reg_cnt = impl_desc.get("epi_reg_cnt")
+        task_reg_cnt = 72 if impl_desc.get("task_reg_cnt") is None else int(impl_desc["task_reg_cnt"])
 
         if static_expert_shape is None:
             raise NotImplementedError("Sm100MegaMoEMxfp8GluKernel requires a static_expert_shape.")
         if hidden != static_expert_shape[2]:
             raise ValueError(f"hidden ({hidden}) must equal static_expert_shape[2] ({static_expert_shape[2]}).")
         token_back_by_dispatch = token_back_mode != "epi_warps"
+        if schedule_mode == "phase_interleave" and token_back_mode != "epi_warps":
+            raise ValueError("MegaMoE phase_interleave is validated only with token_back_mode='epi_warps'.")
+        if token_in_async_flags and flag_batch != 1:
+            raise ValueError("asynchronous token-in flags require flag_batch=1.")
+        self.input_dedup_mode = input_dedup_mode
+        self.token_in_async_flags = token_in_async_flags
 
         combine_format = CombineFormat.parse("bf16" if combine_format is None else str(combine_format))
         if fc2_in_kernel_topk_reduce and (token_back_by_dispatch or combine_format.is_quantized):
@@ -856,6 +971,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             token_back_by_dispatch=token_back_by_dispatch,
             epi_flag_batch=epi_flag_batch,
             gate_up_clamp=gate_up_clamp,
+            bf16_swiglu_io=bool(problem_desc.get("bf16_swiglu_io")),
             apply_topk_in_fc1=self.apply_topk_at_fc1,
             generate_c=generate_c,
             use_stg_fc1=use_stg_fc1,
@@ -868,6 +984,16 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             fc2_bulk_ring=impl_desc.get("fc2_bulk_ring", 1),
             fc2_row_skew_bytes=impl_desc.get("fc2_row_skew_bytes", 0),
             weight_storage_mode=weight_storage_mode,
+            weight_dtype=weight_dtype,
+            schedule_mode=schedule_mode,
+            phase_interleave_prologue_tiles=phase_interleave_prologue_tiles,
+            phase_interleave_defer_consumers_until_full=phase_interleave_defer_consumers_until_full,
+            phase_interleave_fuse_ready_probe_and_producer_claim=phase_interleave_fuse_ready_probe_and_producer_claim,
+            fc2_m_group=fc2_m_group,
+            ring_slots=impl_desc.get("ring_slots") or 0,
+            fc1_only=self.fc1_pass == "recompute",
+            epi_reg_cnt=epi_reg_cnt,
+            task_reg_cnt=task_reg_cnt,
         )
 
         # --- Warp topology: expand to 12 warps (or 16 for standalone token-back). ---
@@ -944,6 +1070,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         self.intermediate_gateup = static_expert_shape[1]
         self.intermediate_downproj = self.intermediate_gateup // 2
         self.num_total_experts = world_size * self.num_experts_per_rank
+        self.rank_bf16 = bool(problem_desc.get("rank_bf16"))
         self.reduce_topk_in_kernel = fc2_in_kernel_topk_reduce
         self.token_back_schedule_mode = load_balance_mode if load_balance_mode == "atomic_counter" else "static"
 
@@ -955,11 +1082,11 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         hidden_per_fc2_cluster_tile = mma_tiler_mnk[1] * cluster_n
         fc2_done_signals_per_token_tile = ceil_div(hidden, hidden_per_fc2_cluster_tile) * cluster_m * cluster_n
         promised_launchable_sm_count = launch_cluster_count * cluster_m * cluster_n
-        quant_kind = _AB_DTYPE_TO_QUANT_KIND[ab_dtype]
+        quant_kind = QuantKind(_quant_kind)
         dispatch_dtype = problem_desc.get("dispatch_dtype", "mxfp8")
         if dispatch_dtype not in ("mxfp8", "bf16"):
             raise ValueError(f"Unsupported MXFP8 dispatch dtype {dispatch_dtype!r}.")
-        rank_dispatch = training_rank_mode(impl_desc.get("input_dedup_mode", "off")) == "rank"
+        tc_input_dedup_mode = token_comm_dedup_mode(self.input_dedup_mode, is_w4a8=quant_kind is QuantKind.mxfp4_mxfp8)
         tc_problem_desc = ProblemDesc(
             {
                 "world_size": world_size,
@@ -985,6 +1112,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 "promised_launchable_sm_count": promised_launchable_sm_count,
                 "drop_on_overflow": drop_on_overflow,
                 "token_in_flag_batch": flag_batch,
+                "token_in_async_flags": self.token_in_async_flags,
                 "token_in_transfer_warp_count": len(self.dispatch_warp_id),
                 "dispatch_rows_per_warp": impl_desc.get("dispatch_rows_per_warp", 1),
                 "dispatch_tile_quant": impl_desc.get("dispatch_tile_quant", False),
@@ -1007,10 +1135,10 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 "retired_gemm_trace": self.retired_gemm_trace,
                 "receive_row_trace": impl_desc.get("receive_row_trace", False),
                 "dispatch_quant_chunk_elements": impl_desc.get("dispatch_quant_chunk_elements", 1280),
-                "dispatch_quant_stages": impl_desc.get("dispatch_quant_stages", 2 if dispatch_dtype == "bf16" or rank_dispatch else 1),
+                "dispatch_quant_stages": impl_desc.get("dispatch_quant_stages", 2 if dispatch_dtype == "bf16" or tc_input_dedup_mode == "unique_list" else 1),
                 "save_dispatch_bf16": dispatch_dtype == "bf16" and self.enable_col_quant,
                 "interleave_source_ranks": True,
-                "input_dedup_mode": "unique_list" if rank_dispatch else "off",
+                "input_dedup_mode": tc_input_dedup_mode,
                 "token_back_mode": token_back_mode,
                 "token_back_schedule_mode": self.token_back_schedule_mode,
                 "reduce_topk_in_kernel": fc2_in_kernel_topk_reduce,
@@ -1045,6 +1173,8 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         sched_local_bytes, sched_shared_bytes = self.sched_device_ws.local_and_shared_bytes
         assert sched_local_bytes <= 16 and sched_shared_bytes == 0
 
+        if self.rank_bf16 and (fc2_in_kernel_topk_reduce or skip_topk_reduce):
+            raise ValueError("rank_bf16 requires the external TopkReduce kernel (incompatible with in-kernel or skipped topk reduce)")
         # --- Post-kernel top-k reduction (skipped under in-kernel REDG reduce). ---
         self.combine_vector_bytes = impl_desc.get("combine_vector_bytes", 16)
         self._topk_reduce = (
@@ -1052,7 +1182,8 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             if fc2_in_kernel_topk_reduce or skip_topk_reduce
             else TopkReduce(
                 hidden, num_topk, combine_format,
-                num_experts=self.num_total_experts if self.batch_invariant else None,
+                num_experts=self.num_total_experts if self.batch_invariant or self.rank_bf16 else None,
+                experts_per_rank=self.num_experts_per_rank if self.rank_bf16 else None,
                 vector_bytes=self.combine_vector_bytes,
                 batch_invariant=self.batch_invariant,
                 persistent=self.topk_reduce_persistent,
@@ -1061,6 +1192,9 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         )
 
         # --- Device workspace (next model): fc1 pool/output + token_comm regions. ---
+        self.backward_state_bytes = impl_desc.get("backward_state_bytes", 0)
+        if self.backward_state_bytes < 0:
+            raise ValueError("backward_state_bytes must be nonnegative")
         self._mega_device_workspace = self._build_megamoe_device_workspace()
 
         self.expert_count = self.num_total_experts
@@ -1180,12 +1314,26 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         sf_column_count = round_up(ceil_div(self.intermediate_downproj, self.sf_vec_size), 4)
         max_sf_rows = self.token_comm.worst_case_sf_token_count
         counter_slot_count = self.token_comm.max_fc1_ready_slot_count
+        output_rows = self.pool_token_capacity
+        if self.ring_slots:
+            output_rows = max_sf_rows = self.ring_slots * self.mma_tiler[0]
 
         device_workspace = DeviceWorkspace()
+        if self.backward_state_bytes:
+            # DeviceWorkspace places persistent regions first, then data in
+            # registration order. Leave the first data slot untouched so dGLU
+            # can keep its own counters here while both launches reuse the rest.
+            device_workspace.register(
+                self.backward_state_region,
+                cutlass.Uint8,
+                (self.backward_state_bytes,),
+                buffer_space="local",
+                byte_alignment=256,
+            )
         device_workspace.register(
             self.fc1_output_region,
             self.ab_dtype,
-            (self.pool_token_capacity, self.intermediate_downproj),
+            (output_rows, self.intermediate_downproj),
             buffer_space="local",
             mem_order=(1, 0),
             byte_alignment=128,
@@ -1322,7 +1470,9 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         self.token_comm.token_in(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
         if cutlass.const_expr(self.pdl_columns and not self.pdl_tile_columns):
             self._publish_received_rows(warp_idx, lane_idx)
-        if cutlass.const_expr(self.token_comm.token_back_enabled and not self.token_back_standalone):
+        # A replay emits no FC2 tiles. In particular there is no FC2 scale
+        # plane to send and no FC2-ready signal for MXFP8 combine.
+        if cutlass.const_expr(self.token_comm.token_back_enabled and not self.token_back_standalone and not self.fc1_only):
             self.token_comm.token_back(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
 
     @cute.jit
@@ -1662,7 +1812,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             self._validate_fixed_matrix(
                 fc1_c, cutlass.BFloat16, aux_shapes["fc1_c"]
             )
-        if cutlass.const_expr(self.enable_col_quant):
+        if cutlass.const_expr(self.enable_col_quant and self.fc1_pass != "checkpoint"):
             if cutlass.const_expr(col_quant_data is None or col_quant_sf is None):
                 raise ValueError("enable_col_quant=True requires data and scale outputs.")
             self._validate_fixed_matrix(
@@ -1787,9 +1937,10 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         )
 
         # With PDL, launch the column kernel immediately after its producer, then reduce.
-        run_reduce = cutlass.const_expr(not self.reduce_topk_in_kernel and not self.skip_topk_reduce)
+        run_reduce = cutlass.const_expr(not self.reduce_topk_in_kernel and not self.skip_topk_reduce and not self.fc1_only)
         if cutlass.const_expr(run_reduce):
-            indices = topk_indices if cutlass.const_expr(self.batch_invariant) else None
+            # Masked slots have no FC2 writer and can contain a previous call's data.
+            indices = topk_indices if cutlass.const_expr(self.batch_invariant or self.rank_bf16) else None
             scores = None if cutlass.const_expr(self.apply_topk_at_fc1) else topk_scores
             if cutlass.const_expr(self.topk_reduce_persistent != (num_valid_tokens is not None)):
                 raise ValueError("num_valid_tokens is required exactly when topk_reduce_persistent=True.")
@@ -1799,7 +1950,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                     counters=counters, num_tokens_dev=num_valid_tokens, topk_indices=indices,
                 )
 
-        if cutlass.const_expr(self.enable_col_quant):
+        if cutlass.const_expr(self.enable_col_quant and self.fc1_pass != "checkpoint"):
             # Requantize the received X pool using the snapshotted per-expert counts.
             lw = local_workspace
             data_offset = dw.offset(

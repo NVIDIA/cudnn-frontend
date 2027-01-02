@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+from functools import partial
 import threading
 
 import torch
 
 from ..._math import round_up
+from ._cutedsl import require_megamoe_cutedsl
 from ._launch import _to_cute
 
 
@@ -57,6 +59,8 @@ class Mxfp8TrainingStager:
             raise TypeError("training staging topk_weights must be contiguous FP32")
         if output.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2) or output.ndim != 2 or output.shape[1] != self.hidden or not output.is_contiguous():
             raise ValueError("training staging output must be contiguous MXFP8 " f"(capacity, {self.hidden})")
+        if output.data_ptr() % 16 != 0:
+            raise ValueError("training staging output must be 16-byte aligned")
         if token_count > output.shape[0]:
             raise ValueError(f"token count {token_count} exceeds capacity {output.shape[0]}")
         logical_sf_columns = self.hidden // 32
@@ -87,6 +91,39 @@ class Mxfp8TrainingStager:
             raise ValueError("all training staging tensors must share one device")
         return token_count
 
+    def bind_expert_scan(self, snapshot: torch.Tensor, counts: torch.Tensor, ends: torch.Tensor, padding: int):
+        """Bind the scan before peer launch. Run it on the bound stream after the expert counts are written."""
+        if padding <= 0:
+            raise ValueError(f"expert scan padding must be positive, got {padding}")
+        for name, tensor in (("snapshot", snapshot), ("counts", counts), ("ends", ends)):
+            if tensor.ndim != 1 or tensor.dtype is not torch.int32 or not tensor.is_contiguous() or not tensor.is_cuda:
+                raise ValueError(f"expert scan {name} must be a 1D contiguous Int32 CUDA tensor")
+        if counts.shape != snapshot.shape or ends.shape != snapshot.shape:
+            raise ValueError("expert scan tensors must share one shape")
+        if not (snapshot.device == counts.device == ends.device):
+            raise ValueError("expert scan tensors must share one device")
+        import cuda.bindings.driver as cuda
+
+        device = snapshot.device
+        with torch.cuda.device(device):
+            dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
+            stream = torch.cuda.current_stream(device)
+            key = ("expert_scan", dev_idx, snapshot.numel(), padding)
+            args = tuple(_to_cute(t, assumed_align=4, dynamic_layout=False) for t in (snapshot, counts, ends)) + (cuda.CUstream(stream.cuda_stream),)
+            with self._lock:
+                compiled = self._compiled.get(key)
+                if compiled is None:
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError("warm up the expert scan before CUDA graph capture")
+                    require_megamoe_cutedsl()
+                    import cutlass.cute as cute
+
+                    from ._training_stage_kernel import PaddedExpertScan
+
+                    compiled = cute.compile(PaddedExpertScan(snapshot.numel(), padding), *args)
+                    self._compiled[key] = compiled
+            return partial(compiled, *args)
+
     def stage(
         self,
         source: torch.Tensor,
@@ -113,48 +150,56 @@ class Mxfp8TrainingStager:
         routing_partially_aliased = (topk_idx.data_ptr() == output_topk_idx.data_ptr()) != (topk_weights.data_ptr() == output_topk_weights.data_ptr())
         if routing_partially_aliased:
             raise ValueError("training staging routing inputs must either both alias " "their outputs or neither alias")
-        # The forward and backward kernels read all capacity rows. A shorter
-        # call must invalidate its tail even when the live routes are in place.
-        output_topk_idx[token_count:].fill_(-1)
-        if token_count == 0:
-            return
+        device = source.device
+        with torch.cuda.device(device):
+            # The forward and backward kernels read all capacity rows. A shorter
+            # call must invalidate its tail even when the live routes are in place.
+            if token_count < output.shape[0]:
+                output_topk_idx[token_count:].fill_(-1)
+            if token_count == 0:
+                return
 
-        import cuda.bindings.driver as cuda
+            import cuda.bindings.driver as cuda
 
-        stream = torch.cuda.current_stream(source.device)
-        # CuTe reads storage directly. A contiguous PyTorch view can still carry a lazy negation.
-        args = (
-            _stage_rows(source.resolve_neg(), source.element_size()),
-            _stage_rows(topk_idx.resolve_neg(), 4),
-            _stage_rows(topk_weights.resolve_neg(), 4),
-            _stage_rows(output, 16),
-            _stage_rows(output_sf, 4),
-            _stage_rows(output_topk_idx, 4),
-            _stage_rows(output_topk_weights, 4),
-            cuda.CUstream(stream.cuda_stream),
-        )
-        key = (
-            source.device.index,
-            source.dtype,
-            output.dtype,
-            self.hidden,
-            self.top_k,
-            output_sf.shape[1],
-            batch_invariant,
-        )
-        with self._lock:
-            compiled = self._compiled.get(key)
-            if compiled is None:
-                if torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError("MXFP8 training stager must be compiled before " "CUDA graph capture")
-                import cutlass.cute as cute
+            dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
+            stream = torch.cuda.current_stream(device)
+            # CuTe reads storage directly. A contiguous PyTorch view can still carry a lazy negation.
+            resolved_source = source.resolve_neg()
+            source_aligned_16 = (not batch_invariant) and (resolved_source.data_ptr() % 16) == 0
+            args = (
+                _stage_rows(resolved_source, 16 if source_aligned_16 else resolved_source.element_size()),
+                _stage_rows(topk_idx.resolve_neg(), 4),
+                _stage_rows(topk_weights.resolve_neg(), 4),
+                _stage_rows(output, 16),
+                _stage_rows(output_sf, 4),
+                _stage_rows(output_topk_idx, 4),
+                _stage_rows(output_topk_weights, 4),
+                cuda.CUstream(stream.cuda_stream),
+            )
+            key = (
+                dev_idx,
+                source.dtype,
+                output.dtype,
+                self.hidden,
+                self.top_k,
+                output_sf.shape[1],
+                batch_invariant,
+                source_aligned_16,
+            )
+            with self._lock:
+                compiled = self._compiled.get(key)
+                if compiled is None:
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError("MXFP8 training stager must be compiled before " "CUDA graph capture")
+                    require_megamoe_cutedsl()
+                    import cutlass.cute as cute
 
-                from ._training_stage_kernel import Mxfp8TrainingStageKernel
+                    from ._training_stage_kernel import Mxfp8TrainingStageKernel
 
-                kernel = Mxfp8TrainingStageKernel(self.hidden, self.top_k, batch_invariant=batch_invariant)
-                compiled = cute.compile(kernel, *args)
-                self._compiled[key] = compiled
-        compiled(*args)
+                    kernel = Mxfp8TrainingStageKernel(self.hidden, self.top_k, batch_invariant=batch_invariant, source_aligned_16=source_aligned_16)
+                    compiled = cute.compile(kernel, *args)
+                    self._compiled[key] = compiled
+            compiled(*args)
 
 
 __all__ = ["Mxfp8TrainingStager"]

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 
 import torch
@@ -24,7 +25,7 @@ from ..._types import (
     MoeEpNativeWeight,
     MoeEpNativeWeightLayout,
 )
-from ..._validation import validate_training_non_aliasing
+from ..._validation import _reject_neg_or_conj, validate_training_non_aliasing
 from ._adapter import Mxfp8Weights
 
 
@@ -171,29 +172,31 @@ def _expect_staging_tensor(
         raise ValueError(f"{name} must have dtype {dtype}, got {tensor.dtype}")
     if tensor.device != device:
         raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+    _reject_neg_or_conj(name, tensor)
     if tensor.data_ptr() % 16:
         raise ValueError(f"{name} must be at least 16-byte aligned")
 
 
-def _expect_scale_staging(
-    name: str,
-    tensor: torch.Tensor,
-    *,
-    experts: int,
-    raw_rows: int,
-    raw_columns: int,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> None:
-    elements = round_up(raw_rows, 128) * round_up(raw_columns, 4)
-    _expect_staging_tensor(
-        name,
-        tensor,
-        shape=(experts, elements),
-        stride=(elements, 1),
-        dtype=dtype,
-        device=device,
-    )
+def _validate_pack_staging(*matrices, forward: bool) -> None:
+    """Check both destinations and all source aliases before packing either weight."""
+    tensors = {}
+    for name, source, payload, scale in matrices:
+        # Sources are logical (E, K, N). Packed E2M1 pairs become contiguous
+        # (E, N, K/2). MXFP8 keeps the logical shape with K-major forward data.
+        experts, k, n = source.logical_shape
+        if source.format._is_mxfp4:
+            shape, stride, dtype = (experts, n, k // 2), (n * (k // 2), k // 2, 1), torch.uint8
+        else:
+            shape, dtype = (experts, k, n), source.data.dtype
+            stride = (k * n, 1, k) if forward else (k * n, n, 1)
+        _expect_staging_tensor(f"out.{name}_payload", payload, shape=shape, stride=stride, dtype=dtype, device=source.device)
+        elements = round_up(n, 128) * round_up(k // 32, 4)
+        _expect_staging_tensor(f"out.{name}_scale", scale, shape=(experts, elements), stride=(elements, 1), dtype=torch.float8_e8m0fnu, device=source.device)
+        tensors[f"weights.{name}.data"] = source.data
+        tensors[f"weights.{name}.scale"] = source.scale
+        tensors[f"out.{name}_payload"] = payload
+        tensors[f"out.{name}_scale"] = scale
+    validate_training_non_aliasing(tensors)
 
 
 def forward_native_to_kernel(weights: MoeEpNativeForwardWeights) -> Mxfp8Weights:
@@ -248,12 +251,118 @@ def backward_discrete_native_to_kernel(
 
 def _validate_pack_sources(first_name: str, first: BlockScaledTensor, second_name: str, second: BlockScaledTensor) -> None:
     for name, value in ((first_name, first), (second_name, second)):
-        if not isinstance(value, BlockScaledTensor) or not value.format._is_mxfp8 or value.axis != 1:
-            raise TypeError(f"{name} must be an axis-1 MXFP8 BlockScaledTensor")
+        if not isinstance(value, BlockScaledTensor) or not (value.format._is_mxfp8 or value.format._is_mxfp4) or value.axis != 1:
+            raise TypeError(f"{name} must be an axis-1 MXFP8 or MXFP4 BlockScaledTensor")
         if not value.data.is_contiguous() or not value.scale.is_contiguous():
             raise ValueError(f"{name} data and scale must be contiguous")
+        _reject_neg_or_conj(f"{name}.data", value.data)
+        _reject_neg_or_conj(f"{name}.scale", value.scale)
     if first.format is not second.format:
-        raise ValueError(f"{first_name} and {second_name} must have the same MXFP8 operand format")
+        kind = "MXFP8" if (first.format._is_mxfp8 and second.format._is_mxfp8) else "weight"
+        raise ValueError(f"{first_name} and {second_name} must have the same {kind} operand format")
+
+
+_PACK_KERNELS = {}
+_PACK_LOCK = threading.Lock()
+
+
+def _pack_w4a8(target: torch.Tensor, target_sf: torch.Tensor, weight: BlockScaledTensor, mode: str) -> bool:
+    """Pack payload and blocked scales, or return False for the torch path.
+
+    Callers validate compact storage, shape, disjointness and destination
+    alignment. A full tile covers 128 packed rows and eight rows of scales.
+    """
+    source = weight.data
+    experts, rows, cols = source.shape
+    if (
+        not source.is_cuda
+        or not source.numel()
+        or rows % 128
+        or cols % 128
+        or source.data_ptr() % 4
+        or weight.logical_shape != (experts, rows * 2, cols)
+        or weight.scale.shape != (experts, rows // 16, cols)
+        or weight.scale.device != source.device
+        or target.shape != (experts, cols, rows)
+        or target_sf.numel() != weight.scale.numel()
+        or experts > 65535
+        or rows // 128 > 65535
+        or cols >= 2**31
+    ):
+        return False
+    key = (source.device.index, mode)
+    with torch.cuda.device(source.device):
+        with _PACK_LOCK:
+            kernel = _PACK_KERNELS.get(key)
+            if kernel is None:
+                # Standalone packing can be the first call inside capture, or
+                # run in an environment without the optional MegaMoE compiler.
+                if torch.cuda.is_current_stream_capturing():
+                    return False
+                from ._cutedsl import _cutlass_installed, require_megamoe_cutedsl
+
+                if not _cutlass_installed():
+                    return False
+                if torch.cuda.get_device_capability(source.device)[0] < 9:
+                    return False
+                try:
+                    require_megamoe_cutedsl()
+                except RuntimeError:
+                    return False
+            import cuda.bindings.driver as cuda
+            import cutlass
+            import cutlass.cute as cute
+            from cutlass.cute.runtime import make_ptr
+
+            from ...._cutlass_compat import AddressSpace
+
+            args = (
+                make_ptr(cutlass.Int32, source.data_ptr(), AddressSpace.gmem, assumed_align=4),
+                make_ptr(cutlass.Int32, target.data_ptr(), AddressSpace.gmem, assumed_align=4),
+                make_ptr(cutlass.Uint8, weight.scale.data_ptr(), AddressSpace.gmem, assumed_align=1),
+                make_ptr(cutlass.Int32, target_sf.data_ptr(), AddressSpace.gmem, assumed_align=4),
+                cutlass.Int32(experts),
+                cutlass.Int32(rows),
+                cutlass.Int32(cols),
+                cuda.CUstream(torch.cuda.current_stream(source.device).cuda_stream),
+            )
+            if kernel is None:
+                from ._w4a8_pack_kernel import W4A8PackKernel
+
+                kernel = cute.compile(W4A8PackKernel(mode), *args)
+                _PACK_KERNELS[key] = kernel
+        kernel(*args)
+    return True
+
+
+def _copy_gate_up_interleaved_w4a8_forward(
+    target: torch.Tensor,
+    source: torch.Tensor,
+    intermediate: int,
+) -> None:
+    """Pack ``(E, H // 2, gate||up)`` uint8 into ``(E, 2I, H // 2)`` K-major with 32-row gate/up interleave."""
+
+    experts, packed_k, gate_up = source.shape
+    if tuple(target.shape) != (experts, gate_up, packed_k) or gate_up != 2 * intermediate:
+        raise ValueError("forward W4A8 FC1 training weight shape mismatch")
+    pairs = intermediate // 32
+    source_view = source.view(experts, packed_k, 2, pairs, 32).permute(0, 3, 2, 4, 1)
+    target.view(experts, pairs, 2, 32, packed_k).copy_(source_view)
+
+
+def _copy_gate_up_interleaved_w4a8_backward(
+    target: torch.Tensor,
+    source: torch.Tensor,
+    intermediate: int,
+) -> None:
+    """Pack ``(E, I, H)`` uint8 (packed ``gate||up`` along dim 1) into ``(E, H, I)`` K-major with 32-element (16B) strip interleave."""
+
+    experts, packed_gate_up, output = source.shape
+    if tuple(target.shape) != (experts, output, packed_gate_up) or packed_gate_up != intermediate:
+        raise ValueError("backward W4A8 W1-transpose training weight shape mismatch")
+    pairs = intermediate // 32
+    source_view = source.view(experts, 2, pairs, 16, output).permute(0, 4, 2, 1, 3)
+    target.view(experts, output, pairs, 2, 16).copy_(source_view)
 
 
 def materialize_forward(
@@ -273,83 +382,39 @@ def materialize_forward(
     fc1 = weights.fc1
     fc2 = weights.fc2
     _validate_pack_sources("weights.fc1", fc1, "weights.fc2", fc2)
-    experts, hidden, gate_up = fc1.data.shape
-    intermediate = fc2.data.shape[1]
-    if tuple(fc2.data.shape) != (experts, intermediate, hidden) or gate_up != 2 * intermediate:
+    experts, hidden, gate_up = fc1.logical_shape
+    intermediate = fc2.logical_shape[1]
+    if tuple(fc2.logical_shape) != (experts, intermediate, hidden) or gate_up != 2 * intermediate:
         raise ValueError("forward source weight shapes are inconsistent")
     if fc2.device != fc1.device:
         raise ValueError("forward source weights must share one device")
-    sf_dtype = torch.float8_e8m0fnu
-    _expect_staging_tensor(
-        "out.fc1_payload",
-        out.fc1_payload,
-        shape=tuple(fc1.data.shape),
-        stride=(hidden * gate_up, 1, hidden),
-        dtype=fc1.data.dtype,
-        device=fc1.device,
+    if hidden % 128 or intermediate % 128:
+        raise ValueError(f"native weight packing requires hidden ({hidden}) and intermediate ({intermediate}) divisible by 128")
+    _validate_pack_staging(
+        ("fc1", fc1, out.fc1_payload, out.fc1_scale),
+        ("fc2", fc2, out.fc2_payload, out.fc2_scale),
+        forward=True,
     )
-    _expect_staging_tensor(
-        "out.fc2_payload",
-        out.fc2_payload,
-        shape=tuple(fc2.data.shape),
-        stride=(intermediate * hidden, 1, intermediate),
-        dtype=fc2.data.dtype,
-        device=fc1.device,
-    )
-    _expect_scale_staging(
-        "out.fc1_scale",
-        out.fc1_scale,
-        experts=experts,
-        raw_rows=gate_up,
-        raw_columns=hidden // 32,
-        dtype=sf_dtype,
-        device=fc1.device,
-    )
-    _expect_scale_staging(
-        "out.fc2_scale",
-        out.fc2_scale,
-        experts=experts,
-        raw_rows=hidden,
-        raw_columns=intermediate // 32,
-        dtype=sf_dtype,
-        device=fc1.device,
-    )
-    validate_training_non_aliasing(
-        {
-            "weights.fc1.data": fc1.data,
-            "weights.fc1.scale": fc1.scale,
-            "weights.fc2.data": fc2.data,
-            "weights.fc2.scale": fc2.scale,
-            "out.fc1_payload": out.fc1_payload,
-            "out.fc1_scale": out.fc1_scale,
-            "out.fc2_payload": out.fc2_payload,
-            "out.fc2_scale": out.fc2_scale,
-        }
-    )
-    _copy_gate_up_interleaved_last(out.fc1_payload, fc1.data, intermediate)
-    _copy_blocked_scales_gate_up_rows(
-        out.fc1_scale,
-        fc1.scale,
-        intermediate=intermediate,
-        reduction_blocks=hidden // 32,
-    )
-    out.fc2_payload.copy_(fc2.data)
-    _copy_blocked_scales_plain(
-        out.fc2_scale,
-        fc2.scale,
-        raw_rows=hidden,
-        raw_columns=intermediate // 32,
-    )
+    is_mxfp4 = fc1.format._is_mxfp4
+    if not is_mxfp4 or not _pack_w4a8(out.fc1_payload, out.fc1_scale, fc1, "forward"):
+        if is_mxfp4:
+            _copy_gate_up_interleaved_w4a8_forward(out.fc1_payload, fc1.data, intermediate)
+        else:
+            _copy_gate_up_interleaved_last(out.fc1_payload, fc1.data, intermediate)
+        _copy_blocked_scales_gate_up_rows(out.fc1_scale, fc1.scale, intermediate=intermediate, reduction_blocks=hidden // 32)
+    if not is_mxfp4 or not _pack_w4a8(out.fc2_payload, out.fc2_scale, fc2, "plain"):
+        out.fc2_payload.copy_(fc2.data.transpose(1, 2) if is_mxfp4 else fc2.data)
+        _copy_blocked_scales_plain(out.fc2_scale, fc2.scale, raw_rows=hidden, raw_columns=intermediate // 32)
     return MoeEpNativeForwardWeights(
         fc1=MoeEpNativeWeight(
             out.fc1_payload,
             out.fc1_scale,
-            MoeEpNativeWeightLayout.FORWARD_FC1_GATE_UP_INTERLEAVED_32_V1,
+            (MoeEpNativeWeightLayout.FORWARD_FC1_W4A8_GATE_UP_INTERLEAVED_32_V1 if is_mxfp4 else MoeEpNativeWeightLayout.FORWARD_FC1_GATE_UP_INTERLEAVED_32_V1),
         ),
         fc2=MoeEpNativeWeight(
             out.fc2_payload,
             out.fc2_scale,
-            MoeEpNativeWeightLayout.FORWARD_FC2_K_MAJOR_V1,
+            (MoeEpNativeWeightLayout.FORWARD_FC2_W4A8_K_MAJOR_V1 if is_mxfp4 else MoeEpNativeWeightLayout.FORWARD_FC2_K_MAJOR_V1),
         ),
     )
 
@@ -371,86 +436,42 @@ def materialize_backward(
     w2t = weights.w2_transpose
     w1t = weights.w1_transpose
     _validate_pack_sources("weights.w2_transpose", w2t, "weights.w1_transpose", w1t)
-    experts, hidden, intermediate = w2t.data.shape
-    if tuple(w1t.data.shape) != (experts, 2 * intermediate, hidden):
+    experts, hidden, intermediate = w2t.logical_shape
+    if tuple(w1t.logical_shape) != (experts, 2 * intermediate, hidden):
         raise ValueError("backward source weight shapes are inconsistent")
     if w1t.device != w2t.device:
         raise ValueError("backward source weights must share one device")
-    _expect_staging_tensor(
-        "out.w2_transpose_payload",
-        out.w2_transpose_payload,
-        shape=tuple(w2t.data.shape),
-        stride=(hidden * intermediate, intermediate, 1),
-        dtype=w2t.data.dtype,
-        device=w2t.device,
+    if hidden % 128 or intermediate % 128:
+        raise ValueError(f"native backward weight packing requires hidden ({hidden}) and intermediate ({intermediate}) divisible by 128")
+    _validate_pack_staging(
+        ("w2_transpose", w2t, out.w2_transpose_payload, out.w2_transpose_scale),
+        ("w1_transpose", w1t, out.w1_transpose_payload, out.w1_transpose_scale),
+        forward=False,
     )
-    _expect_staging_tensor(
-        "out.w1_transpose_payload",
-        out.w1_transpose_payload,
-        shape=tuple(w1t.data.shape),
-        stride=(2 * intermediate * hidden, hidden, 1),
-        dtype=w1t.data.dtype,
-        device=w2t.device,
-    )
-    sf_dtype = torch.float8_e8m0fnu
-    _expect_scale_staging(
-        "out.w2_transpose_scale",
-        out.w2_transpose_scale,
-        experts=experts,
-        raw_rows=intermediate,
-        raw_columns=hidden // 32,
-        dtype=sf_dtype,
-        device=w2t.device,
-    )
-    _expect_scale_staging(
-        "out.w1_transpose_scale",
-        out.w1_transpose_scale,
-        experts=experts,
-        raw_rows=hidden,
-        raw_columns=2 * intermediate // 32,
-        dtype=sf_dtype,
-        device=w2t.device,
-    )
-    validate_training_non_aliasing(
-        {
-            "weights.w2_transpose.data": w2t.data,
-            "weights.w2_transpose.scale": w2t.scale,
-            "weights.w1_transpose.data": w1t.data,
-            "weights.w1_transpose.scale": w1t.scale,
-            "out.w2_transpose_payload": out.w2_transpose_payload,
-            "out.w2_transpose_scale": out.w2_transpose_scale,
-            "out.w1_transpose_payload": out.w1_transpose_payload,
-            "out.w1_transpose_scale": out.w1_transpose_scale,
-        }
-    )
-    out.w2_transpose_payload.copy_(w2t.data)
-    _copy_blocked_scales_plain(
-        out.w2_transpose_scale,
-        w2t.scale,
-        raw_rows=intermediate,
-        raw_columns=hidden // 32,
-    )
-    _copy_gate_up_interleaved_reduction(
-        out.w1_transpose_payload,
-        w1t.data,
-        intermediate,
-    )
-    _copy_blocked_scales_gate_up_columns(
-        out.w1_transpose_scale,
-        w1t.scale,
-        intermediate=intermediate,
-        output=hidden,
-    )
+    is_mxfp4 = w2t.format._is_mxfp4
+    if not is_mxfp4 or not _pack_w4a8(out.w2_transpose_payload, out.w2_transpose_scale, w2t, "plain"):
+        out.w2_transpose_payload.copy_(w2t.data.transpose(1, 2) if is_mxfp4 else w2t.data)
+        _copy_blocked_scales_plain(out.w2_transpose_scale, w2t.scale, raw_rows=intermediate, raw_columns=hidden // 32)
+    if not is_mxfp4 or not _pack_w4a8(out.w1_transpose_payload, out.w1_transpose_scale, w1t, "backward"):
+        if is_mxfp4:
+            _copy_gate_up_interleaved_w4a8_backward(out.w1_transpose_payload, w1t.data, intermediate)
+        else:
+            _copy_gate_up_interleaved_reduction(out.w1_transpose_payload, w1t.data, intermediate)
+        _copy_blocked_scales_gate_up_columns(out.w1_transpose_scale, w1t.scale, intermediate=intermediate, output=hidden)
     return MoeEpNativeBackwardWeights(
         w2_transpose=MoeEpNativeWeight(
             out.w2_transpose_payload,
             out.w2_transpose_scale,
-            MoeEpNativeWeightLayout.BACKWARD_W2_TRANSPOSE_V1,
+            (MoeEpNativeWeightLayout.BACKWARD_W2_W4A8_DGRAD_NK_ROW_MAJOR_V1 if is_mxfp4 else MoeEpNativeWeightLayout.BACKWARD_W2_TRANSPOSE_V1),
         ),
         w1_transpose=MoeEpNativeWeight(
             out.w1_transpose_payload,
             out.w1_transpose_scale,
-            MoeEpNativeWeightLayout.BACKWARD_W1_TRANSPOSE_GATE_UP_INTERLEAVED_32_V1,
+            (
+                MoeEpNativeWeightLayout.BACKWARD_W1_W4A8_DGRAD_GATE_UP_INTERLEAVED_32_NK_ROW_MAJOR_V1
+                if is_mxfp4
+                else MoeEpNativeWeightLayout.BACKWARD_W1_TRANSPOSE_GATE_UP_INTERLEAVED_32_V1
+            ),
         ),
     )
 

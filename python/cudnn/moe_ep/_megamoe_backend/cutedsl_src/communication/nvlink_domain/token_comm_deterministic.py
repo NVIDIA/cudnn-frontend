@@ -49,6 +49,7 @@ _quant_spec = {
     "mxfp4": (cutlass.Float4E2M1FN, cutlass.Float8E8M0FNU, 32),
     "mxfp8_e4m3": (cutlass.Float8E4M3FN, cutlass.Float8E8M0FNU, 32),
     "mxfp8_e5m2": (cutlass.Float8E5M2, cutlass.Float8E8M0FNU, 32),
+    "mxfp4_mxfp8": (cutlass.Float8E4M3FN, cutlass.Float8E8M0FNU, 32),
 }
 
 
@@ -1799,8 +1800,8 @@ class TokenCommDeterministic(CtaSplitMixin, KernelComponent):
         self.input_dedup_mode = self._router.input_dedup_mode
         self.input_dedup_store_mode = self._router.input_dedup_store_mode
         self.input_dedup_order = self._router.input_dedup_order
-        if self.input_dedup_mode != "off" and self.quant_kind not in ("mxfp8_e4m3", "mxfp8_e5m2", "bf16"):
-            raise ValueError("Input dedup requires MXFP8 or BF16")
+        if self.input_dedup_mode != "off" and self.quant_kind not in ("mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8", "bf16"):
+            raise ValueError("Input dedup requires MXFP8, MXFP4xMXFP8, or BF16")
         self._nvlink_barrier = NvlinkBarrier(world_size=self.world_size, barrier_id=self.grid_sync_barrier_id)
         self._device_workspace = None
         self._token_comm_args = None

@@ -555,6 +555,47 @@ def stg_v4_b32(address: Int64, word0: Int32, word1: Int32, word2: Int32, word3: 
 
 
 @dsl_user_op
+def stg_v2_b64(address: Int64, word0: Int64, word1: Int64, *, loc=None, ip=None) -> None:
+    """One 16-byte global store (``st.global.v2.b64``) of two ``Int64`` words."""
+    llvm.inline_asm(
+        None,
+        [address.ir_value(), word0.ir_value(), word1.ir_value()],
+        "st.global.v2.b64 [$0], {$1, $2};",
+        "l,l,l",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@cute.jit
+def flush_peer_coalesced_64b(
+    smem_64b_buf: cute.Tensor,
+    peer_lo: Int32,
+    peer_hi: Int32,
+    byte_col_start: Int64,
+    warp_idx: int,
+    thread_in_warp,
+) -> None:
+    """Store 32 shared-memory rows per warp, with four adjacent lanes writing each 64-byte row."""
+    s_u64 = cute.recast_tensor(smem_64b_buf, Int64)
+    grp = thread_in_warp >> Int32(2)  # 0..7
+    sub = thread_in_warp & Int32(3)   # 0..3 (16B chunk)
+    col_byte_off = byte_col_start + Int64(sub * Int32(16))
+    for w in cutlass.range_constexpr(4):
+        src_lane = Int32(w * 8) + grp
+        r_lo = cute.arch.shuffle_sync(peer_lo, src_lane)
+        r_hi = cute.arch.shuffle_sync(peer_hi, src_lane)
+        row_addr = (Int64(r_hi) << Int64(32)) | (Int64(r_lo) & Int64(0xFFFFFFFF))
+        if row_addr != Int64(0):
+            src_row = Int32(warp_idx * 32) + src_lane
+            v0 = s_u64[src_row, sub * Int32(2)]
+            v1 = s_u64[src_row, sub * Int32(2) + Int32(1)]
+            stg_v2_b64(row_addr + col_byte_off, v0, v1)
+
+
+@dsl_user_op
 def stg_f32(address: Int64, value: Float32, predicate: Optional[Int32] = None, *, loc=None, ip=None) -> None:
     if predicate is None:
         llvm.inline_asm(
@@ -1337,6 +1378,7 @@ __all__ = [
     "stg_f32",
     "stg_u8",
     "stg_u32",
+    "stg_v2_b64",
     "stg_v4_b32",
     "tma_load_1d",
     "fence_acq_rel_gpu",

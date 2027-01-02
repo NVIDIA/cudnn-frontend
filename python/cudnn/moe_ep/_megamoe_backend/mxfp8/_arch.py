@@ -28,6 +28,10 @@ class MegaMoeArchitecture:
     supports_training_wgrad: bool
     forward_kernel: tuple[str, str]
     backward_kernel: tuple[str, str]
+    # W4A8 (MXFP4 weights x MXFP8 activations/gradients) support.
+    supports_w4a8: bool = False
+    # Forward kernel supports ``scheduling="phase_interleave"`` (without mixed-CGA).
+    supports_forward_phase_interleave: bool = False
 
     @property
     def uses_blackwell_dgrad(self) -> bool:
@@ -53,11 +57,13 @@ class MegaMoeArchitecture:
         ``combine_format`` is the expert-combine format (a ``MoeFormat`` or its string value).
         """
 
-        if not self.supports_forward_schedule_options:
-            if tuning.scheduling == "phase_interleave":
+        if tuning.scheduling == "phase_interleave":
+            if not (self.supports_forward_schedule_options or self.supports_forward_phase_interleave):
                 raise NotImplementedError(f"MoeEp MegaMoE {name}.scheduling='phase_interleave' is not supported on {self.name}")
-            if tuning.mixed_cga:
-                raise NotImplementedError(f"MoeEp MegaMoE {name}.mixed_cga=True is not supported on {self.name}")
+            if not self.supports_forward_schedule_options and tuning.token_back_mode != "epi_warps":
+                raise NotImplementedError(f"MoeEp MegaMoE {name}.scheduling='phase_interleave' requires token_back_mode='epi_warps' on {self.name}")
+        if not self.supports_forward_schedule_options and tuning.mixed_cga:
+            raise NotImplementedError(f"MoeEp MegaMoE {name}.mixed_cga=True is not supported on {self.name}")
         if self.forward_bulk_store_requires_quantized_combine and tuning.fc2_bulk_store != "off" and combine_format == "bf16":
             raise NotImplementedError(f"MoeEp MegaMoE {name}.fc2_bulk_store requires combine_format='mxfp8' on {self.name}, got 'bf16'")
 
@@ -69,7 +75,7 @@ class MegaMoeArchitecture:
             raise NotImplementedError("sm_specialized dispatch requires Rubin SM107")
         if tuning.token_back_mode != "epi_warps":
             raise NotImplementedError(f"MoeEp training_backward_tuning.token_back_mode={tuning.token_back_mode!r} is not supported on {self.name}")
-        if tuning._effective_input_dedup_mode == "rank" and tuning.dgrad_optimization != "ds3_ep4_pattern":
+        if tuning._effective_input_dedup_mode == "rank" and tuning._kernel_dgrad_optimization != "ds3_ep4_pattern":
             raise NotImplementedError(f"MoeEp training_backward_tuning.input_dedup_mode='rank' requires the DS3 preset on {self.name}")
 
 
@@ -90,7 +96,9 @@ BLACKWELL_SM100 = MegaMoeArchitecture(
     supports_forward_schedule_options=False,
     supports_backward_transport_options=False,
     forward_bulk_store_requires_quantized_combine=True,
-    supports_training_wgrad=False,
+    supports_training_wgrad=True,
+    supports_w4a8=True,
+    supports_forward_phase_interleave=True,
     forward_kernel=(
         "blackwell.training.mega.fwd_glu.glu_mxfp8_mega_moe_kernel",
         "Sm100MegaMoEMxfp8GluKernel",
@@ -99,6 +107,12 @@ BLACKWELL_SM100 = MegaMoeArchitecture(
         "blackwell.training.mega.bwd_dglu.dglu_mxfp8_mega_moe_kernel",
         "Sm100MegaMoEMxfp8DgluKernel",
     ),
+)
+BLACKWELL_SM103 = replace(
+    BLACKWELL_SM100,
+    name="Blackwell SM103",
+    compute_capability=(10, 3),
+    cute_dsl_arch="sm_103a",
 )
 RUBIN_SM107 = MegaMoeArchitecture(
     name="Rubin SM107",
@@ -109,6 +123,7 @@ RUBIN_SM107 = MegaMoeArchitecture(
     supports_backward_transport_options=True,
     forward_bulk_store_requires_quantized_combine=False,
     supports_training_wgrad=True,
+    supports_w4a8=False,
     forward_kernel=(
         "rubin.training.mega.fwd_glu.glu_mxfp8_mega_moe_kernel",
         "Sm107MegaMoEMxfp8GluKernel",
@@ -118,12 +133,12 @@ RUBIN_SM107 = MegaMoeArchitecture(
         "Sm107MegaMoEMxfp8DgluKernel",
     ),
 )
-_ARCHITECTURES = {architecture.compute_capability: architecture for architecture in (BLACKWELL_SM100, RUBIN_SM107)}
+_ARCHITECTURES = {architecture.compute_capability: architecture for architecture in (BLACKWELL_SM100, BLACKWELL_SM103, RUBIN_SM107)}
 
 # Batch-invariant rollout executes the same forward kernel as training.
 _BATCH_INVARIANT_ARCHITECTURES = {
     (10, 0): replace(BLACKWELL_SM100, supports_inference=True),
-    (10, 3): replace(BLACKWELL_SM100, name="Blackwell SM103", compute_capability=(10, 3), cute_dsl_arch="sm_103a", supports_inference=True),
+    (10, 3): replace(BLACKWELL_SM103, supports_inference=True),
     (10, 7): RUBIN_SM107,
 }
 
@@ -156,6 +171,7 @@ def inference_architecture_for(compute_capability: tuple[int, int], *, batch_inv
 
 __all__ = [
     "BLACKWELL_SM100",
+    "BLACKWELL_SM103",
     "RUBIN_SM107",
     "MegaMoeArchitecture",
     "architecture_for",

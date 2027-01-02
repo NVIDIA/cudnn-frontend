@@ -231,14 +231,15 @@ def test_training_dedup_candidate_keys_use_effective_mode():
     assert _training_tuning_key(sm) == _training_tuning_key(replace(sm, input_dedup_mode="off"))
     assert _training_tuning_key(sm) != _training_tuning_key(replace(sm, dfc2_role_clusters=6))
     standalone = replace(explicit_rank, token_back_mode="standalone_warps")
-    candidates = [explicit_off, explicit_rank, ds3, ds3_rank, standalone]
+    rank_dedup = replace(baseline, dgrad_optimization="rank_dedup")
+    candidates = [explicit_off, explicit_rank, ds3, ds3_rank, rank_dedup, standalone]
     assert normalize_candidates(baseline, candidates, warmup_iters=0, timed_iters=1, max_candidates=4, key=_training_tuning_key) == (
         baseline,
         explicit_rank,
         ds3,
         standalone,
     )
-    for implicit, explicit in ((baseline, explicit_off), (ds3, ds3_rank)):
+    for implicit, explicit in ((baseline, explicit_off), (ds3, ds3_rank), (rank_dedup, ds3)):
         implicit_config = _training_config(physical_recv_pool_rows=None, training_backward_tuning=implicit)
         explicit_config = _training_config(physical_recv_pool_rows=None, training_backward_tuning=explicit)
         assert _training_prepare_signature(implicit_config) == _training_prepare_signature(explicit_config)

@@ -368,6 +368,7 @@ class TopkReduce:
         rms_cluster: Optional[int] = None,
         use_scaled_mxfp8_cvt: bool = False,
         pdl_trigger_after_wait: bool = False,
+        experts_per_rank: Optional[int] = None,
     ) -> None:
         """``internode = (experts_per_rank, ranks_per_node, remote_node_slots)`` enables the ordered reduce
         with one BF16 node partial per remote node (design invariant I11): a token's local top-k cells
@@ -383,6 +384,9 @@ class TopkReduce:
         self.num_topk = int(num_topk)
         self.num_experts = None if num_experts is None else int(num_experts)
         self.batch_invariant = batch_invariant
+        self.experts_per_rank = experts_per_rank
+        if experts_per_rank is not None and (combine_format.is_quantized or not num_experts or experts_per_rank <= 0):
+            raise ValueError("Rank partials require BF16 combine and a contiguous expert partition.")
         self.combine_format = combine_format
         # ``sm_arch=None`` means "Blackwell or newer", the greenfield default.
         # SM90 has no packed f32x2 math, so the Hopper MegaMoE kernel passes its
@@ -402,6 +406,11 @@ class TopkReduce:
             if self.use_scalar_math and combine_format.name != "bf16":
                 raise ValueError(
                     f"sm_arch={sm_arch!r} only supports BF16 combine, got {combine_format.name!r}."
+                )
+        if experts_per_rank is not None:
+            if ll_encoded or internode is not None or self.use_scalar_math:
+                raise ValueError(
+                    "Rank partials (experts_per_rank) require SM100+ non-polled, single-node BF16 reduce."
                 )
         if vector_bytes is None:
             #   * static: 8 B only helps small token counts on B200, and Rubin
@@ -438,6 +447,7 @@ class TopkReduce:
                 and _is_fp8_fmt
                 and not self.use_scalar_math
                 and not shared_term
+                and self.experts_per_rank is None
                 and self.num_topk <= 8
             ):
                 min_blocks_per_mp = 8
@@ -449,6 +459,8 @@ class TopkReduce:
                     regs_needed += self.hidden_per_thread * cutlass.BFloat16.width // 32
                     if self.num_topk <= self._prefetch_limit:
                         regs_needed += self.num_topk
+                if self.experts_per_rank is not None:
+                    regs_needed += self.num_topk + self.hidden_per_thread + self.hidden_per_thread // 2
                 min_blocks_per_mp = max(4, min(8, 65536 // (128 * regs_needed)))
         self.min_blocks_per_mp = int(min_blocks_per_mp)
         self.internode = internode
@@ -649,6 +661,8 @@ class TopkReduce:
             raise ValueError("rms_weight and rms_eps come exactly with a reduce built with rms_norm=True.")
         if cutlass.const_expr(rms_weight is not None):
             rms_weight = cute.make_tensor(rms_weight.iterator, cute.make_layout((self.hidden,), stride=(1,)))
+        if cutlass.const_expr(self.experts_per_rank is not None and (topk_indices is None or topk_score is not None)):
+            raise ValueError("Rank partials require routing indices and preweighted expert outputs.")
         threads = self.cta_threads
         if cutlass.const_expr(self.persistent):
             if cutlass.const_expr(counters is None or num_tokens_dev is None):
@@ -1356,7 +1370,42 @@ class TopkReduce:
             load_bits = min(max_bits, hidden_per_thread * fmt.act_dtype.width)
             store_bits = min(max_bits, hidden_per_thread * out_dtype.width)
 
-            if cutlass.const_expr(not fmt.is_quantized):
+            if cutlass.const_expr(self.experts_per_rank is not None):
+                # Match a BF16 rank-reduced transport in registers. Each expert
+                # row is read once. The first occurrence of a rank absorbs later
+                # matches, rounds once to BF16, then joins the FP32 final sum.
+                # Cost depends on top-k, independent of the EP world size.
+                load_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=load_bits)
+                owners = cute.make_rmem_tensor((num_topk,), Int32)
+                terms = cute.make_rmem_tensor((hidden_per_thread, num_topk), cutlass.BFloat16)
+                for k in cutlass.range_constexpr(num_topk):
+                    raw_index = topk_indices[token_idx, Int32(k)]
+                    owners[k] = Int32(-1)
+                    if cutlass.const_expr(topk_indices.element_type is cutlass.Int32):
+                        slot_valid = cutlass.Uint32(raw_index) < cutlass.Uint32(self.num_experts)
+                    else:
+                        slot_valid = cutlass.Uint64(raw_index) < cutlass.Uint64(self.num_experts)
+                    if slot_valid:
+                        expert = Int32(raw_index)
+                        owners[k] = expert // self.experts_per_rank
+                        cute.copy(
+                            load_atom,
+                            mark_alignment(codes[k, None], hidden_per_thread * cutlass.BFloat16.width // 8),
+                            terms[None, k],
+                        )
+                acc.fill(0.0)
+                for k in cutlass.range_constexpr(num_topk):
+                    if owners[k] >= 0:
+                        partial = cute.make_rmem_tensor((hidden_per_thread,), Float32)
+                        partial.store(terms[None, k].load().to(Float32))
+                        for j in cutlass.range_constexpr(k + 1, num_topk):
+                            if owners[j] == owners[k]:
+                                add_shared_term(partial, terms[None, j], hidden_per_thread)
+                                owners[j] = Int32(-1)
+                        rounded = cute.make_rmem_tensor((hidden_per_thread,), cutlass.BFloat16)
+                        rounded.store(partial.load().to(cutlass.BFloat16))
+                        add_shared_term(acc, rounded, hidden_per_thread)
+            elif cutlass.const_expr(not fmt.is_quantized):
                 load_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=load_bits)
                 # Plain-sum path on sm_100+: the bf16 terms go straight into the
                 # f32 adder (add.rn.f32.bf16), no cvt. Seed with +0.0 so k == 0
@@ -1562,6 +1611,8 @@ class TopkReduce:
         worker_stride: Int32,
     ) -> None:
         """In-kernel grid-stride TopK reduction over ``(token, hidden_tile)`` workers."""
+        if cutlass.const_expr(self.experts_per_rank is not None):
+            raise NotImplementedError("TopkReduce.run_device does not support rank partials (experts_per_rank)")
         hidden_per_thread = self.hidden_per_thread
         hidden_tiles = self.hidden_tiles
         num_topk: cutlass.Constexpr[int] = self.num_topk

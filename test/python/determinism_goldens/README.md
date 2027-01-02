@@ -3897,6 +3897,27 @@ torchrun --standalone --nproc-per-node=4 -m pytest moe_ep/test_moe_ep_shared_exp
 torchrun --standalone --nproc-per-node=4 -m pytest -m L1 'moe_ep/test_moe_ep_combine_wgrad.py::test_training_initialization_recovery[shared]' 'moe_ep/test_moe_ep_combine_wgrad.py::test_training_initialization_late_rank[shared]'
 ```
 
+### W4A8 MegaMoE training
+
+On NVIDIA B300 with Python 3.12, PyTorch 2.12.1, CUDA 13.0, cuDNN 9.20
+and CuTe DSL 4.8.0, 43 L0 GPU cases passed across shards. No stored
+goldens changed. From `test/python`, the combined selection is
+
+```bash
+CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n0 \
+    -m "L0 and not cpu_only_test" moe_ep/test_moe_ep_w4a8_{training,backward}.py
+```
+
+- Dual quantization checks payload and scale bytes for both matrix
+  orientations against a tensor reference. Packing checks include partial tiles.
+- EP1 checkpoint forward compares the symmetric BF16 output and overflow
+  status with an unbounded run across ring reuse. The 18,433-token case uses
+  one resident block per SM. The stress control uses three.
+- The end-to-end test compares output, dX, routing gradients and both dWs
+  with a dequantized FP32 reference. Graph replay compares forward and dX
+  exactly. FP32 routing reductions can reorder across tiles, so tolerance
+  checks do not establish bitwise determinism.
+
 ### MoeEp staging and Blackwell EP1 backward (2026-12-16 UTC)
 
 The staging fixes on top of `093679382` were tested with cuDNN 9.29.0,

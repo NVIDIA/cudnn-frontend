@@ -162,6 +162,7 @@ def _write_expert_weight_descriptors(
     mma_tiler: cutlass.Constexpr,
     mma_tiler_sfb: cutlass.Constexpr,
     static_expert_shape: cutlass.Constexpr,
+    b_tma_internal: cutlass.Constexpr = None,
 ) -> None:
     """Build this CTA's expert weight TensorMaps, one set of four per cluster variant."""
     expert_idx = cute.arch.block_idx()[0]
@@ -210,6 +211,7 @@ def _write_expert_weight_descriptors(
                     mma_tiler,
                     tiled_mma,
                     cluster_layout_vmnk_shapes[cluster_variant],
+                    internal_type=b_tma_internal,
                 )
             cpasync.copy_tensormap(
                 atom,
@@ -245,6 +247,7 @@ def initialize_discrete_weight_descriptors(
     mma_tiler: cutlass.Constexpr,
     mma_tiler_sfb: cutlass.Constexpr,
     static_expert_shape: cutlass.Constexpr,
+    b_tma_internal: cutlass.Constexpr = None,
 ) -> None:
     """Uniform-CGA launch: build this CTA's four expert weight TensorMaps."""
     _write_expert_weight_descriptors(
@@ -253,7 +256,7 @@ def initialize_discrete_weight_descriptors(
         descriptor_workspace, tiled_mma, tiled_mma_sfb, b_smem_layout, sfb_smem_layout,
         (cluster_layout_vmnk_shape,), (cluster_layout_sfb_vmnk_shape,),
         ab_dtype, sf_dtype, sf_vec_size, cluster_shape_mn, mma_tiler, mma_tiler_sfb,
-        static_expert_shape,
+        static_expert_shape, b_tma_internal,
     )
 
 
@@ -285,6 +288,7 @@ def initialize_mixed_cga_discrete_weight_descriptors(
     mma_tiler: cutlass.Constexpr,
     mma_tiler_sfb: cutlass.Constexpr,
     static_expert_shape: cutlass.Constexpr,
+    b_tma_internal: cutlass.Constexpr = None,
 ) -> None:
     """Mixed-CGA launch: build the preferred and the fallback-cluster TensorMap sets."""
     _write_expert_weight_descriptors(
@@ -294,7 +298,7 @@ def initialize_mixed_cga_discrete_weight_descriptors(
         (cluster_layout_vmnk_shape, fallback_cluster_layout_vmnk_shape),
         (cluster_layout_sfb_vmnk_shape, fallback_cluster_layout_sfb_vmnk_shape),
         ab_dtype, sf_dtype, sf_vec_size, cluster_shape_mn, mma_tiler, mma_tiler_sfb,
-        static_expert_shape,
+        static_expert_shape, b_tma_internal,
     )
 
 

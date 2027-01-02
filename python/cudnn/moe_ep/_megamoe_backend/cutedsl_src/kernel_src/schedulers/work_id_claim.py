@@ -1,7 +1,7 @@
 """Blackwell persistent work-ID claim backends."""
 
 import dataclasses
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import cutlass
 import cutlass.cute as cute
@@ -410,6 +410,19 @@ def _claim_grid_stride_work_id(work_id_state: GridStrideWorkIdState) -> Tuple[In
 
 
 @cute.jit
+def _consume_counter_broadcast(state: AtomicCounterWorkIdState) -> Int32:
+    """Read a claim or readiness word before allowing the leader's next st.async."""
+    pipeline = state.cluster_pipeline
+    broadcast = cute.make_tensor(state.broadcast_pointer, cute.make_layout((1,)))
+    pipeline.consumer_wait(state.consumer_state)
+    payload = broadcast[0]
+    cute.arch.fence_acq_rel_cta()
+    cute.arch.fence_proxy("async.shared", space="cta")
+    pipeline.sync_object_empty.arrive(state.consumer_state.index, Int32(0))
+    return payload
+
+
+@cute.jit
 def _claim_atomic_counter_work_id(
     work_id_state: AtomicCounterWorkIdState, atomic_counter_index=0
 ) -> Tuple[Int32, AtomicCounterWorkIdState]:
@@ -421,7 +434,6 @@ def _claim_atomic_counter_work_id(
         raise ValueError(
             f"atomic_counter_index must be in [0, {work_id_state.counter_count}), got {atomic_counter_index}."
         )
-    broadcast_tensor = cute.make_tensor(work_id_state.broadcast_pointer, cute.make_layout((1,)))
     cluster_pipeline = work_id_state.cluster_pipeline
     selected_counter_pointer = work_id_state.counter_pointer + Int32(atomic_counter_index)
 
@@ -453,10 +465,7 @@ def _claim_atomic_counter_work_id(
             mbarrier_arrive_expect_tx_on_peer(full_barrier_pointer, Int32(4), lane_idx)
     work_id_state.producer_state.advance()
 
-    cluster_pipeline.consumer_wait(work_id_state.consumer_state)
-    linear_work_id = broadcast_tensor[0]
-    cute.arch.fence_acq_rel_cta()
-    cluster_pipeline.sync_object_empty.arrive(work_id_state.consumer_state.index, Int32(0))
+    linear_work_id = _consume_counter_broadcast(work_id_state)
     work_id_state.consumer_state.advance()
     return linear_work_id, work_id_state
 
@@ -479,9 +488,6 @@ def broadcast_atomic_counter_ready(
     if cutlass.const_expr(not isinstance(ready_is_mask, bool)):
         raise TypeError("ready_is_mask must be a Python bool.")
 
-    broadcast_tensor = cute.make_tensor(
-        work_id_state.broadcast_pointer, cute.make_layout((1,))
-    )
     cluster_pipeline = work_id_state.cluster_pipeline
 
     if work_id_state.is_leader_cta:
@@ -517,14 +523,106 @@ def broadcast_atomic_counter_ready(
             )
     work_id_state.producer_state.advance()
 
-    cluster_pipeline.consumer_wait(work_id_state.consumer_state)
-    ready_payload = broadcast_tensor[0]
-    cute.arch.fence_acq_rel_cta()
-    cluster_pipeline.sync_object_empty.arrive(
-        work_id_state.consumer_state.index, Int32(0)
-    )
+    ready_payload = _consume_counter_broadcast(work_id_state)
     work_id_state.consumer_state.advance()
     return ready_payload != Int32(0), work_id_state
+
+
+@cute.jit
+def _compute_ring_max_fc1_id(
+    fc2_counter_pointer: cute.Pointer,
+    ring_limit_params: Tuple[int, int, int, int],
+    consumer_block: Optional[Int32] = None,
+) -> Int32:
+    """Compute the largest safe FC1 work ID from the live FC2 claim counter.
+
+    With per-expert M-grouped strips of width at most ``G = fc2_m_group``, every
+    FC2 tile of block ``b`` has work ID ``< (b + G) * blocks_fc2`` regardless of
+    expert boundary alignment.  Hence every block strictly below
+    ``max(0, c_fc2 // blocks_fc2 - (G - 1))`` has already had all its FC2 tiles
+    claimed.
+    """
+    blocks_fc2, fc2_m_group, ring_lead_blocks, blocks_fc1 = ring_limit_params
+    c_fc2 = cute.arch.load(fc2_counter_pointer, Int32, sem="relaxed", scope="gpu")
+    finished_fc2_blocks = c_fc2 // Int32(blocks_fc2) - Int32(fc2_m_group - 1)
+    if finished_fc2_blocks < Int32(0):
+        finished_fc2_blocks = Int32(0)
+    bound_block = finished_fc2_blocks
+    if cutlass.const_expr(consumer_block is not None):
+        if consumer_block < bound_block:
+            bound_block = consumer_block
+    return (bound_block + Int32(ring_lead_blocks)) * Int32(blocks_fc1)
+
+
+@cute.jit
+def _claim_below(counter: cute.Pointer, limit: Int32) -> Int32:
+    """Claim one ID below this leader's limit, or skip without advancing."""
+    # Another cluster can advance past a held FC2 reader's private limit
+    # between the load and an unconditional add. A wrapped FC1 would then
+    # wait for the very reader that this leader has yet to publish.
+    current = cute.arch.load(counter, Int32, sem="relaxed", scope="gpu")
+    claimed = Int32(-2)
+    while current < limit:
+        previous = cute.arch.atomic_cas(counter, cmp=current, val=current + Int32(1), sem="relaxed", scope="gpu")
+        if previous == current:
+            claimed = current
+            current = limit
+        else:
+            current = previous
+    return claimed
+
+
+@cute.jit
+def claim_atomic_counter_ring_bounded_work_id(
+    work_id_state: AtomicCounterWorkIdState,
+    ring_limit_params: Tuple[int, int, int, int],
+    fallback_to_fc2: bool = True,
+    consumer_block: Optional[Int32] = None,
+) -> Tuple[Int32, Int32, AtomicCounterWorkIdState]:
+    """Claim one FC1 work ID if within the ring lead bound, else fall back to FC2 or skip.
+
+    Uses the same single 32-bit cluster broadcast word as ``_claim_atomic_counter_work_id``:
+    non-negative payloads are FC1 work IDs, ``-2`` skips without exhausting when
+    ``fallback_to_fc2=False``, and ``-1 - fc2_id`` (negative) encodes an FC2 fallback claim.
+    """
+    cluster_pipeline = work_id_state.cluster_pipeline
+    fc1_counter_pointer = work_id_state.counter_pointer
+    fc2_counter_pointer = work_id_state.counter_pointer + Int32(1)
+
+    if work_id_state.is_leader_cta:
+        cluster_pipeline.producer_acquire(work_id_state.producer_state)
+        full_barrier_pointer = cluster_pipeline.sync_object_full.get_barrier(work_id_state.producer_state.index)
+        thread_idx, _, _ = cute.arch.thread_idx()
+        lane_idx = thread_idx % Int32(32)
+        payload = Int32(-2)
+        if lane_idx == Int32(0):
+            max_fc1_id = _compute_ring_max_fc1_id(
+                fc2_counter_pointer,
+                ring_limit_params,
+                consumer_block=consumer_block,
+            )
+            payload = _claim_below(fc1_counter_pointer, max_fc1_id)
+            if cutlass.const_expr(fallback_to_fc2):
+                if payload < Int32(0):
+                    payload = Int32(-1) - cute.arch.atomic_add(fc2_counter_pointer, Int32(1))
+        payload = Int32(cute.arch.shuffle_sync(payload, offset=0, mask=0xFFFFFFFF, mask_and_clamp=31))
+        if lane_idx < Int32(work_id_state.cluster_size):
+            store_i32_to_peer_cluster_smem_async(
+                work_id_state.broadcast_pointer, payload, full_barrier_pointer, lane_idx
+            )
+            mbarrier_arrive_expect_tx_on_peer(full_barrier_pointer, Int32(4), lane_idx)
+    work_id_state.producer_state.advance()
+
+    payload = _consume_counter_broadcast(work_id_state)
+    work_id_state.consumer_state.advance()
+
+    claimed_stream = Int32(0)
+    claimed_work_id = payload
+    if cutlass.const_expr(fallback_to_fc2):
+        if payload < Int32(0):
+            claimed_stream = Int32(1)
+            claimed_work_id = Int32(-1) - payload
+    return claimed_stream, claimed_work_id, work_id_state
 
 
 @cute.jit
@@ -534,14 +632,19 @@ def broadcast_atomic_counter_ready_or_claim(
     ready_threshold: Int32,
     atomic_counter_index=0,
     ready_is_mask: bool = False,
+    ring_limit_params: Optional[Tuple[int, int, int, int]] = None,
+    consumer_block: Optional[Int32] = None,
 ) -> Tuple[Boolean, Int32, AtomicCounterWorkIdState]:
     """Probe readiness or claim one work ID in one cluster transaction.
 
     The leader first performs the same acquire readiness load as
     :func:`broadcast_atomic_counter_ready`.  When the counter is not ready it
     immediately claims one ID from ``atomic_counter_index`` before broadcasting
-    the result.  A negative payload denotes readiness; valid work IDs are
-    non-negative, so the one-word cluster broadcast ABI remains unchanged.
+    the result (unless ``ring_limit_params`` is set and the counter has already
+    reached the ring lead bound, in which case ``-2`` is broadcast to skip the
+    claim without exhausting the stream).  ``-1`` denotes readiness; valid work
+    IDs are non-negative, so the one-word cluster broadcast ABI remains
+    unchanged.
 
     This primitive is intentionally limited to a single claimed ID.  It is the
     bundle-1 fast path used while a full-readiness-gated consumer is held
@@ -559,9 +662,6 @@ def broadcast_atomic_counter_ready_or_claim(
             f"{work_id_state.counter_count}), got {atomic_counter_index}."
         )
 
-    broadcast_tensor = cute.make_tensor(
-        work_id_state.broadcast_pointer, cute.make_layout((1,))
-    )
     cluster_pipeline = work_id_state.cluster_pipeline
     selected_counter_pointer = (
         work_id_state.counter_pointer + Int32(atomic_counter_index)
@@ -574,8 +674,9 @@ def broadcast_atomic_counter_ready_or_claim(
         )
         thread_idx, _, _ = cute.arch.thread_idx()
         lane_idx = thread_idx % Int32(32)
-        # -1 is the ready sentinel.  A failed probe replaces it with the
-        # non-negative ID returned by the Linear1 atomic counter.
+        # -1 is the ready sentinel; -2 denotes claim skipped due to max_claim_id.
+        # A failed probe otherwise replaces it with the non-negative ID returned
+        # by the Linear1 atomic counter.
         payload = Int32(-1)
         if lane_idx == Int32(0):
             observed = cute.arch.load(
@@ -587,9 +688,17 @@ def broadcast_atomic_counter_ready_or_claim(
             else:
                 ready = observed >= ready_threshold
             if not ready:
-                payload = cute.arch.atomic_add(
-                    selected_counter_pointer, Int32(1)
-                )
+                if cutlass.const_expr(ring_limit_params is not None):
+                    max_fc1_id = _compute_ring_max_fc1_id(
+                        work_id_state.counter_pointer + Int32(1),
+                        ring_limit_params,
+                        consumer_block=consumer_block,
+                    )
+                    payload = _claim_below(selected_counter_pointer, max_fc1_id)
+                else:
+                    payload = cute.arch.atomic_add(
+                        selected_counter_pointer, Int32(1)
+                    )
         payload = Int32(
             cute.arch.shuffle_sync(
                 payload,
@@ -610,12 +719,7 @@ def broadcast_atomic_counter_ready_or_claim(
             )
     work_id_state.producer_state.advance()
 
-    cluster_pipeline.consumer_wait(work_id_state.consumer_state)
-    payload = broadcast_tensor[0]
-    cute.arch.fence_acq_rel_cta()
-    cluster_pipeline.sync_object_empty.arrive(
-        work_id_state.consumer_state.index, Int32(0)
-    )
+    payload = _consume_counter_broadcast(work_id_state)
     work_id_state.consumer_state.advance()
     return payload == Int32(-1), payload, work_id_state
 
@@ -909,6 +1013,7 @@ __all__ = [
     "WorkIdExhaustedSentinel",
     "broadcast_atomic_counter_ready",
     "broadcast_atomic_counter_ready_or_claim",
+    "claim_atomic_counter_ring_bounded_work_id",
     "claim_work_id",
     "early_exit_max_work_id",
     "initialize_fixed_group_mixed_cga_work_id_state",

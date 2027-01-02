@@ -104,6 +104,8 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
         element and no launch resets it: the caller zeroes it once on the stream before the first of the launches that
         share it, and those launches split one tile list (each tile runs once). The global-descriptor and A-reuse
         kernels then launch nothing in front of the GEMM.
+    :param persistent_grid_divisor: Divide the resident cluster budget between independent kernels.
+        Values above one require persistent atomic tile claims. The default uses the entire grid.
     """
 
     #: Set by ``__init__`` from ``sample_scheduler_counter``; None: the clusters claim from the workspace counter.
@@ -135,6 +137,7 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
         launch_pdl_dependents_at_entry: bool = False,
         pdl_mode: str = "wait_at_start",
         sample_scheduler_counter: Optional[torch.Tensor] = None,
+        persistent_grid_divisor: int = 1,
     ):
         if sample_a is not None and not is_torch_tensor(sample_a):
             raise ValueError(
@@ -231,6 +234,11 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
         if not isinstance(atomic_counter_claim, bool):
             raise ValueError(f"atomic_counter_claim must be a bool, got {atomic_counter_claim!r}")
         self.atomic_counter_claim = atomic_counter_claim
+        if type(persistent_grid_divisor) is not int or persistent_grid_divisor < 1:
+            raise ValueError("persistent_grid_divisor must be a positive integer")
+        if persistent_grid_divisor > 1 and not atomic_counter_claim:
+            raise ValueError("a partitioned grid requires persistent atomic tile claims")
+        self.persistent_grid_divisor = persistent_grid_divisor
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
         check_pdl_mode(pdl_mode, use_pdl, launch_pdl_dependents_at_entry)
@@ -424,7 +432,8 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
 
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is not available")
-        device = torch.cuda.current_device()
+        a_device = self.a_desc.device
+        device = torch.cuda.current_device() if a_device.type != "cuda" or a_device.index is None else int(a_device.index)
         from cudnn.tensor_adapter import has_tcgen05
 
         major, minor = torch.cuda.get_device_capability(device)
@@ -466,17 +475,22 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
             **options,
         )
 
-        hardware_info = cutlass.utils.HardwareInfo()
-        max_active_clusters = hardware_info.get_max_active_clusters(self.cluster_shape_mn[0] * self.cluster_shape_mn[1])
-        self._workspace_bytes = max(kernel.get_workspace_bytes(), 1)
-        self._workspace = torch.empty(self._workspace_bytes, dtype=torch.uint8, device=self.a_desc.device)
-        self._scratch_nbytes = self._workspace_bytes if self.atomic_counter_claim else 0
-        fake_stream = make_fake_stream(use_tvm_ffi_env_stream=False)
+        a_device = self.a_desc.device
+        dev_idx = torch.cuda.current_device() if a_device.type != "cuda" or a_device.index is None else int(a_device.index)
+        with torch.cuda.device(dev_idx):
+            hardware_info = cutlass.utils.HardwareInfo(device_id=dev_idx)
+            max_active_clusters = hardware_info.get_max_active_clusters(self.cluster_shape_mn[0] * self.cluster_shape_mn[1])
+            if self.persistent_grid_divisor > 1:
+                max_active_clusters = max(1, max_active_clusters // self.persistent_grid_divisor)
+            self._workspace_bytes = max(kernel.get_workspace_bytes(), 1)
+            self._workspace = torch.empty(self._workspace_bytes, dtype=torch.uint8, device=self.a_desc.device)
+            self._scratch_nbytes = self._workspace_bytes if self.atomic_counter_claim else 0
+            fake_stream = make_fake_stream(use_tvm_ffi_env_stream=False)
 
-        if self.weight_mode == MoEWeightMode.DENSE:
-            self._compile_dense(kernel, max_active_clusters, fake_stream)
-        else:
-            self._compile_discrete(kernel, max_active_clusters, fake_stream)
+            if self.weight_mode == MoEWeightMode.DENSE:
+                self._compile_dense(kernel, max_active_clusters, fake_stream)
+            else:
+                self._compile_discrete(kernel, max_active_clusters, fake_stream)
 
         if self.sample_a_tensor is not None:
             del self.sample_a_tensor
@@ -501,6 +515,9 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
             and self.sfa_desc.dtype == torch.float8_e8m0fnu
             and self.sfb_desc.dtype == torch.float8_e8m0fnu
             and self.acc_dtype == torch.float32
+            # The fast epilogues store 32 x 64 boxes as 128-byte rows
+            # along N. The stock kernel also supports M-contiguous dW.
+            and self.wgrad_desc.stride[2] == 1
             and BlockScaledMoEGroupedGemmWgradDenseKernel.supports_config(
                 sf_vec_size=self.sf_vec_size,
                 use_2cta_instrs=self.use_2cta_instrs,
@@ -693,7 +710,8 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
             self.single_expert_wgrad_desc.shape,
             self.single_expert_wgrad_desc.stride,
             dtype=self.single_expert_wgrad_desc.dtype,
-            device=self.single_expert_wgrad_desc.device,
+            # The layout sample may be a metadata-only tensor.
+            device=self.a_desc.device,
         )
         cached_single_expert = from_dlpack(
             single_expert_placeholder,

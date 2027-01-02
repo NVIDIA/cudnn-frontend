@@ -55,8 +55,6 @@ from moe_ep.moe_ep_test_support import (
     _sm107_device,
     _training_abi_prepared,
     _training_config,
-    _training_device,
-    _training_wgrad_supported,
     _training_prepared_pair,
     _unpack_wgrad_scale_part_bytes,
 )
@@ -223,36 +221,14 @@ def test_wgrad_operand_validation_names_the_operand():
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_declines_architectures_without_a_wgrad_kernel():
+    from cudnn.moe_ep._megamoe_backend.mxfp8._arch import BLACKWELL_SM100, BLACKWELL_SM103, RUBIN_SM107
     from cudnn.moe_ep._megamoe_backend.mxfp8._wgrad_compile import wgrad_unavailable_reason
 
-    # Decided before any DSL probe, so the reason holds on every installation.
-    reason = wgrad_unavailable_reason((10, 0))
-    assert reason is not None and "not supported on Blackwell SM100" in reason
-    with pytest.raises(NotImplementedError, match="compute capability 10.3"):
-        wgrad_unavailable_reason((10, 3))
-
-
-@pytest.mark.L0
-def test_training_wgrad_declines_on_device_without_a_wgrad_kernel():
-    device = _training_device()
-    if _training_wgrad_supported(device):
-        pytest.skip("this training architecture has a WGrad kernel")
-    capacity = 256
-    with MoeEp(
-        _training_config(
-            num_experts=_EXPERTS,
-            hidden_size=_HIDDEN,
-            intermediate_size=_INTERMEDIATE,
-            top_k=2,
-            max_tokens_per_rank=capacity,
-            physical_recv_pool_rows=_round_up(capacity * 2 + 128 * _EXPERTS, 128),
-            combine_format="bf16",
-        ).public_config
-    ) as op:
-        # Forward and backward still prepare; only WGrad is declined, before any operand check.
-        op.prepare_training(device=device)
-        with pytest.raises(RuntimeError, match="WGrad is not supported on Blackwell SM100"):
-            op.training_wgrad(None, out=None)
+    assert BLACKWELL_SM100.supports_training_wgrad is True
+    assert BLACKWELL_SM103.supports_training_wgrad is True
+    assert RUBIN_SM107.supports_training_wgrad is True
+    with pytest.raises(NotImplementedError, match="compute capability 9.0"):
+        wgrad_unavailable_reason((9, 0))
 
 
 @pytest.mark.cpu_only_test
@@ -402,7 +378,7 @@ def test_training_abi_fingerprint_covers_the_wgrad_plan():
         name: _build_training_abi_facts(config, forward, backward, requirements, source_tree_digest="source", wgrad=wgrad)
         for name, wgrad in (("none", None), ("planned", _fake_wgrad(128)))
     }
-    assert facts["none"]["schema_version"] == 7
+    assert facts["none"]["schema_version"] == 8
     assert facts["none"]["wgrad_kernel"] is None
     planned = facts["planned"]["wgrad_kernel"]
     assert planned["fc2"]["input_order"] == "tensor2d"

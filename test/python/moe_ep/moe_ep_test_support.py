@@ -64,6 +64,8 @@ __all__ = [
     "make_training_graph_pattern_inputs",
     "make_training_graph_pattern_weights",
     "quantize_mxfp8",
+    "quantize_mxfp4",
+    "_make_w4a8_weight_staging",
 ]
 
 
@@ -413,7 +415,44 @@ def quantize_mxfp8(tensor: torch.Tensor, *, axis: int = -1, operand_format: str 
     return BlockScaledTensor(data=encoded.data, scale=encoded.scale, format=encoded.format.value, logical_shape=encoded.logical_shape, axis=encoded.axis)
 
 
+def quantize_mxfp4(tensor: torch.Tensor):
+    """Pack logical (experts, K, N) weights along K with a tensor-only MXFP4 oracle."""
+    from cudnn import BlockScaledTensor, MoeFormat
+
+    weight = tensor.mT
+    # Resolve halfway points toward the even E2M1 code.
+    e, n, k = weight.shape
+    groups = weight.float().reshape(e, n, k // 32, 32)
+    amax = groups.abs().amax(-1)
+    m, exp = torch.frexp(amax * (1.0 / 6.0))
+    exp = torch.where(m == 0, -127, exp - (m == 0.5).int()).clamp(-127, 127)
+    scaled = groups.abs() * torch.exp2(-exp.float()).unsqueeze(-1)
+    codes = torch.zeros_like(scaled, dtype=torch.uint8)
+    for index, mid in enumerate((0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)):
+        codes += (scaled >= mid if index % 2 else scaled > mid).to(torch.uint8)
+    codes |= torch.signbit(groups).to(torch.uint8) << 3
+    data = (codes[..., ::2] | (codes[..., 1::2] << 4)).reshape(e, n, k // 2)
+    sf = (exp + 127).byte().view(torch.float8_e8m0fnu)
+    return BlockScaledTensor(data.transpose(1, 2).contiguous(), sf.transpose(1, 2).contiguous(), MoeFormat.MXFP4, (e, k, n), axis=1)
+
+
 # Training setup
+
+
+def _make_w4a8_weight_staging(e, h, i, device):
+    from cudnn import MoeEpBackwardWeightStaging, MoeEpForwardWeightStaging
+
+    def matrix(n, k):
+        payload = torch.empty((e, n, k // 2), dtype=torch.uint8, device=device)
+        # Each 128 x 128 weight tile has 128 x 4 scale factors.
+        tiles = ((n + 127) // 128) * ((k + 127) // 128)
+        scale = torch.empty((e, tiles * 128 * 4), dtype=torch.float8_e8m0fnu, device=device)
+        return payload, scale
+
+    return (
+        MoeEpForwardWeightStaging(*matrix(2 * i, h), *matrix(h, i)),
+        MoeEpBackwardWeightStaging(*matrix(i, h), *matrix(h, 2 * i)),
+    )
 
 
 def _training_config(**overrides):
@@ -495,6 +534,7 @@ def _training_prepared_pair(config, pool_rows: int = 512):
         kernel=SimpleNamespace(get_aux_output_shapes=lambda: forward_shapes),
         col_quant_sizes_offset=0,
         col_quant_sizes_bytes=8,
+        backward_state_offset=None,
     )
     backward = SimpleNamespace(
         pool_token_capacity=pool_rows,
@@ -516,8 +556,6 @@ def _training_prepared_pair(config, pool_rows: int = 512):
             kernel_local_workspace_bytes=3072,
             kernel_shared_workspace_bytes=4096,
             backward_dprob_bytes=4 * 2 * 4,
-            backward_aux_data_bytes=pool_rows * 512,
-            backward_aux_scale_bytes=512 * 8,
         ),
         kernel=SimpleNamespace(
             get_aux_output_shapes=lambda: backward_shapes,
@@ -1598,7 +1636,7 @@ def _make_discrete_training_weights(forward, backward):
     )
 
 
-def _allocate_stateless_training_outputs(requirements, device, symmetric_buffers):
+def _allocate_stateless_training_outputs(requirements, device, symmetric_buffers, *, forward_only=False):
     """Bind symmetric final outputs and allocate the remaining contracts."""
 
     from cudnn.moe_ep import (
@@ -1623,6 +1661,8 @@ def _allocate_stateless_training_outputs(requirements, device, symmetric_buffers
         valid_route_counts=allocate("valid_route_counts"),
         expert_offsets=allocate("expert_offsets"),
     )
+    if forward_only:
+        return forward
     backward = MoeEpTrainingBackwardOutputs(
         grad_activation=symmetric_buffers["grad_activation"],
         dprob=symmetric_buffers["dprob"],

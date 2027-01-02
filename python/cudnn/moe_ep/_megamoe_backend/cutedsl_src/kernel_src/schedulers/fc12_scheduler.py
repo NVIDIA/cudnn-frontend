@@ -72,7 +72,7 @@ def minimum_phase_interleave_hint(
 
 
 def minimum_phase_interleave_ring_token_blocks(
-    *, blocks_fc1: int, blocks_fc2: int, launch_cluster_cnt_merge_as_preferred: int, hint: int
+    *, blocks_fc1: int, blocks_fc2: int, launch_cluster_cnt_merge_as_preferred: int, hint: int, fc2_m_group: int = 1
 ) -> int:
     """Return the smallest ring workspace, in token blocks, a kernel accepts for the phase-interleaved claim order.
 
@@ -86,15 +86,22 @@ def minimum_phase_interleave_ring_token_blocks(
 
         clusters * hint / blocks_fc1 + clusters * (1 / blocks_fc1 + 1 / blocks_fc2)
 
-    and the bound is that many blocks, rounded up, plus two (the block an id falls into, and one block of
-    margin). It is conservative; it is not a proof.
+    Round up and add two blocks for the current block and a margin. Grouped M traversal also needs
+    room for deferred admission across ragged strips. Take the larger of the two bounds.
     """
-    if blocks_fc1 <= 0 or blocks_fc2 <= 0 or launch_cluster_cnt_merge_as_preferred <= 0 or hint < 0:
-        raise ValueError("The ring bound needs positive block and cluster counts and a non-negative hint.")
+    if blocks_fc1 <= 0 or blocks_fc2 <= 0 or launch_cluster_cnt_merge_as_preferred <= 0 or hint < 0 or fc2_m_group <= 0:
+        raise ValueError("The ring bound needs positive block/group/cluster counts and a non-negative hint.")
     clusters = launch_cluster_cnt_merge_as_preferred
     # Integer ceiling of clusters * (hint + 1) / blocks_fc1 + clusters / blocks_fc2.
     numerator = clusters * (hint + 1) * blocks_fc2 + clusters * blocks_fc1
-    return ceil_div(numerator, blocks_fc1 * blocks_fc2) + 2
+    base = ceil_div(numerator, blocks_fc1 * blocks_fc2) + 2
+    if fc2_m_group > 1:
+        # Ring-bounded deferred admission requires
+        # ring_slots - ceil_div(clusters, blocks_fc1) >= 2 * fc2_m_group - 1
+        # so every held FC2 tile can claim its own producer block across arbitrary
+        # ragged expert strip boundaries without stalling.
+        return max(base, 2 * fc2_m_group + ceil_div(clusters, blocks_fc1))
+    return base
 
 
 def _to_fc12_mapping_cta_coord(cta_coord_in_preferred_cluster: cute.Coord, is_swap_ab: bool) -> cute.Coord:
@@ -983,6 +990,7 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
             "dfc1_m_group": OptionalRequirement(int),
             "defer_consumer_until_full_ready": OptionalRequirement(bool),
             "fuse_ready_probe_and_linear1_claim": OptionalRequirement(bool),
+            "ring_slots": OptionalRequirement(int),
             **_mixed_cga_impl_requirements(),
             "compute_cluster_count": OptionalRequirement(int),
             **shared_expert_impl_requirements(),
@@ -1010,6 +1018,7 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
         self.fuse_ready_probe_and_linear1_claim = impl_desc.get(
             "fuse_ready_probe_and_linear1_claim", False
         )
+        self.ring_slots = impl_desc.get("ring_slots", 0) or 0
         self.non_clc_mixed_cga_config = _make_non_clc_mixed_cga_config(impl_desc)
         self.launch_cluster_cnt_merge_as_preferred = self.non_clc_mixed_cga_config.launch_cluster_cnt_merge_as_preferred
         self.compute_cluster_count = impl_desc.get("compute_cluster_count", self.launch_cluster_cnt_merge_as_preferred)
@@ -1058,6 +1067,24 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
         self.interleave_cycle_length = (
             self.blocks_fc1 + self.fc2_claims_per_token_block
         ) // interleave_gcd
+        if self.ring_slots > 0 and self.defer_consumer_until_full_ready:
+            ring_overshoot_blocks = ceil_div(self.launch_cluster_cnt_merge_as_preferred, self.blocks_fc1)
+            self.ring_lead_blocks = self.ring_slots - ring_overshoot_blocks
+            min_lead = 2 * self.dfc1_m_group - 1
+            if self.ring_lead_blocks < min_lead:
+                raise ValueError(
+                    f"ring_slots={self.ring_slots} is too small for dfc1_m_group={self.dfc1_m_group} "
+                    f"(need lead >= {min_lead} after cluster overshoot {ring_overshoot_blocks})."
+                )
+            self.ring_limit_params = (
+                self.blocks_fc2,
+                self.dfc1_m_group,
+                self.ring_lead_blocks,
+                self.blocks_fc1,
+            )
+        else:
+            self.ring_lead_blocks = 0
+            self.ring_limit_params = None
         self.minimum_global_fc1_claims = minimum_phase_interleave_fc1_claims(
             blocks_fc1=self.blocks_fc1,
             blocks_fc2=self.blocks_fc2,
@@ -1286,6 +1313,7 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
         counter_pointer: cute.Pointer,
         ready_threshold: Int32,
         ready_is_mask: bool = False,
+        consumer_block: Optional[Int32] = None,
     ) -> Tuple[Boolean, SchedulerWorkTileBase]:
         """Probe full readiness and otherwise claim one Linear1 tile.
 
@@ -1318,9 +1346,11 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
                     ready_threshold,
                     claim_stream_index=Int32(0),
                     ready_is_mask=ready_is_mask,
+                    ring_limit_params=self.ring_limit_params,
+                    consumer_block=consumer_block,
                 )
             )
-            if not ready:
+            if (not ready) and (linear_work_id >= Int32(0)):
                 cta_id_in_mapping_cluster = _to_fc12_mapping_cta_coord(
                     work_id_worker.cta_coord_in_preferred_cluster,
                     self.is_swap_ab,
@@ -1344,7 +1374,10 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
 
 
     @cute.jit
-    def gen_next_linear1_work(self) -> SchedulerWorkTileBase:
+    def gen_next_linear1_work(
+        self,
+        consumer_block: Optional[Int32] = None,
+    ) -> SchedulerWorkTileBase:
         """Force one dependency-free Linear1 claim while a Linear2 tile is held.
 
         This corrective claim is outside the normal rolling cadence: the
@@ -1358,7 +1391,14 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
                 "forced Linear1 claims require "
                 "defer_consumer_until_full_ready=True."
             )
+        return self.claim_linear1(consumer_block=consumer_block)
 
+    @cute.jit
+    def claim_linear1(
+        self,
+        consumer_block: Optional[Int32] = None,
+    ) -> SchedulerWorkTileBase:
+        """Claim the next producer for deferred admission or FC1-only replay."""
         work_tile = make_fc12_done_tile(self.is_swap_ab)
         work_id_worker = self._work_id_worker
         task_mapping_state = self._task_mapping_state
@@ -1366,23 +1406,31 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
         fc1_exhausted = control_state.fc1_exhausted
 
         if not fc1_exhausted:
-            linear_work_id = work_id_worker.claim_next_work(
-                Int32(0)
-            )
-            cta_id_in_mapping_cluster = _to_fc12_mapping_cta_coord(
-                work_id_worker.cta_coord_in_preferred_cluster,
-                self.is_swap_ab,
-            )
-            work_tile, stream_has_work, task_mapping_state = (
-                map_phase_interleaved_fc12_work_id(
-                    linear_work_id,
-                    Int32(BlockPhase.Linear1),
-                    cta_id_in_mapping_cluster,
-                    task_mapping_state,
+            if cutlass.const_expr(self.ring_limit_params is not None and consumer_block is not None):
+                linear_work_id = work_id_worker.claim_next_fc1_work_ring_bounded(
+                    self.ring_limit_params,
+                    fallback_to_fc2=False,
+                    consumer_block=consumer_block,
                 )
-            )
-            if not stream_has_work:
-                fc1_exhausted = Boolean(True)
+            else:
+                linear_work_id = work_id_worker.claim_next_work(
+                    Int32(0)
+                )
+            if linear_work_id >= Int32(0):
+                cta_id_in_mapping_cluster = _to_fc12_mapping_cta_coord(
+                    work_id_worker.cta_coord_in_preferred_cluster,
+                    self.is_swap_ab,
+                )
+                work_tile, stream_has_work, task_mapping_state = (
+                    map_phase_interleaved_fc12_work_id(
+                        linear_work_id,
+                        Int32(BlockPhase.Linear1),
+                        cta_id_in_mapping_cluster,
+                        task_mapping_state,
+                    )
+                )
+                if not stream_has_work:
+                    fc1_exhausted = Boolean(True)
 
         control_state.fc1_exhausted = fc1_exhausted
         self._work_id_worker = work_id_worker
@@ -1445,7 +1493,17 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
                 atomic_counter_index = Int32(1)
                 if want_fc1:
                     atomic_counter_index = Int32(0)
-                linear_work_id = work_id_worker.claim_next_work(atomic_counter_index)
+                linear_work_id = Int32(0)
+                if cutlass.const_expr(self.ring_limit_params is not None):
+                    if want_fc1 and (not fc2_exhausted):
+                        linear_work_id = work_id_worker.claim_next_fc1_work_ring_bounded(
+                            self.ring_limit_params,
+                            fallback_to_fc2=True,
+                        )
+                    else:
+                        linear_work_id = work_id_worker.claim_next_work(atomic_counter_index)
+                else:
+                    linear_work_id = work_id_worker.claim_next_work(atomic_counter_index)
                 want_fc1 = work_id_worker.claimed_stream_index == Int32(0)
                 cta_id_in_mapping_cluster = _to_fc12_mapping_cta_coord(
                     work_id_worker.cta_coord_in_preferred_cluster, self.is_swap_ab
@@ -1553,6 +1611,9 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
             "dfc1_m_group",
             "defer_consumer_until_full_ready",
             "fuse_ready_probe_and_linear1_claim",
+            "ring_slots",
+            "ring_lead_blocks",
+            "ring_limit_params",
             "fc2_claims_per_token_block",
             "interleave_fc2_slots",
             "interleave_cycle_length",

@@ -36,11 +36,15 @@ from ._types import (
     MoeEpTrainingForwardOutputs,
     MoeEpTrainingWgradOperands,
     MoeEpTrainingWgradOutputs,
+    MoeEpW4A8Weights,
+    MoeEpTrainingSavedState,
     MoeEpWgradLayout,
     MoeFormat,
     MoeTensor,
 )
 from .api import MoeEp, pack_backward_weights, pack_forward_weights
+from ._w4a8_memory import MoeEpW4A8MemoryPlan, MoeEpW4A8MemoryPolicy
+from .w4a8 import MoeEpW4A8
 
 __all__ = [
     "BlockScaledTensor",
@@ -72,6 +76,11 @@ __all__ = [
     "MoeEpTrainingForwardOutputs",
     "MoeEpTrainingWgradOperands",
     "MoeEpTrainingWgradOutputs",
+    "MoeEpW4A8",
+    "MoeEpW4A8MemoryPolicy",
+    "MoeEpW4A8MemoryPlan",
+    "MoeEpW4A8Weights",
+    "MoeEpTrainingSavedState",
     "MoeEpTuningConfig",
     "MoeEpWgradLayout",
     "MoeFormat",

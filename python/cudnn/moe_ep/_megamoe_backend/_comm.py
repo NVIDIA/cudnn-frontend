@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from typing import Optional, Protocol
 
 import torch
+import torch.distributed as dist
 
+from .._contracts import _training_collective
 from ._runtime import (
     RuntimeHandle,
     RuntimeUnavailableError,
@@ -41,6 +43,55 @@ class _TorchMemoryProvider:
         if peer != 0:
             raise ValueError(f"single-rank symmetric memory has no peer {peer}")
         return int(tensor.data_ptr())
+
+
+class TorchSymmetricMemoryProvider:
+    """Direct peer mappings with PyTorch's CUDA symmetric allocator.
+
+    Only the slab is symmetric. MegaMoE still owns all communication,
+    device barriers and addressing. Never change the process-wide backend.
+    """
+
+    def __init__(self, runtime: RuntimeHandle, preflight):
+        self.runtime = runtime
+        self.preflight = preflight
+        self.handle = None
+        self.published = False
+
+    def allocate(self, nbytes: int, device: torch.device) -> torch.Tensor:
+        with self.preflight("torch symmetric allocation"):
+            from torch.distributed import _symmetric_memory as symm
+
+            if symm.get_backend(device) not in (None, "CUDA"):
+                raise RuntimeUnavailableError("torch symmetric memory requires the CUDA backend")
+            root = symm.empty((nbytes,), dtype=torch.uint8, device=device)
+        with _training_collective():
+            handle = symm.rendezvous(root, self.runtime.group)
+        with self.preflight("torch symmetric rendezvous validation"):
+            if handle.rank != self.runtime.rank or handle.world_size != self.runtime.world_size:
+                raise RuntimeUnavailableError("torch symmetric mapping does not match the EP group")
+            self.handle = handle
+        return root
+
+    def free(self, tensor: torch.Tensor, *, collective: bool = True) -> None:
+        del tensor
+        if self.handle is None:
+            return
+        if collective and self.runtime.world_size > 1 and self.runtime.group is not None and dist.is_available() and dist.is_initialized():
+            with torch.cuda.device(self.runtime.device):
+                torch.cuda.synchronize(self.runtime.device)
+                if self.published:
+                    dist.barrier(group=self.runtime.group)
+        # Retain the peer mappings with the slab on a failed close so the
+        # caller can retry synchronization before releasing the allocation.
+        self.handle = None
+
+    def peer_address(self, tensor: torch.Tensor, peer: int) -> int:
+        # The rendezvous object retains each mapping for the entire slab lifetime.
+        peer_buffer = self.handle.get_buffer(peer, tensor.shape, tensor.dtype)
+        if not peer_buffer.data_ptr():
+            raise RuntimeUnavailableError(f"missing direct mapping to EP peer {peer}")
+        return int(peer_buffer.data_ptr())
 
 
 class _NvshmemMemoryProvider:
@@ -298,13 +349,16 @@ class SymmetricSlab:
             raise ValueError(f"byte view [{offset}, {offset + nbytes}) exceeds " f"symmetric slab size {self._nbytes}")
         return self.root.narrow(0, offset, nbytes)
 
-    def close(self) -> None:
+    def close(self, *, from_finalizer: bool = False) -> None:
         root = self._root
         if root is None:
             self._cleanup_required = False
             return
         try:
-            self._provider.free(root)
+            if from_finalizer and isinstance(self._provider, TorchSymmetricMemoryProvider):
+                self._provider.free(root, collective=False)
+            else:
+                self._provider.free(root)
         except Exception:
             self._cleanup_required = True
             raise

@@ -15,7 +15,7 @@ import torch
 
 from cudnn._cutlass_compat import AddressSpace, SmemAllocator
 from cudnn.frost.tile_dsl.pointwise import div_rn_f32
-from ._nvfp4_schedule import _result
+from ._route_conditions import _result, acquire_non_pool_stream, release_non_pool_stream
 
 
 class PeerDgradStore:
@@ -270,8 +270,6 @@ class TileExchange:
         # wraparound. The child graph needs two distinct, owned non-pool handles
         # that are recycled instead of destroyed so PyTorch's caching allocator
         # never synchronizes a destroyed ExternalStream.
-        from ._nvfp4_schedule import acquire_non_pool_stream, release_non_pool_stream
-
         with torch.cuda.device(state.device), ExitStack() as cleanup:
             streams = []
             for _ in range(2):

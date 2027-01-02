@@ -32,6 +32,7 @@ TensorRole = Literal[
     "fc2_activation_sf",
     "fc2_weight",
     "fc2_weight_sf",
+    "fc2_output",
 ]
 @cute.jit
 def _rewrite_tensor_shape(tensor: cute.Tensor, new_shape: Tuple) -> cute.Tensor:
@@ -52,6 +53,9 @@ class GluMxFp8Fc12SchedExtension:
     fc2_ready_is_mask: bool = False
     weight_storage_mode: WeightStorageMode = "contiguous"
     weight_descriptor_workspace: Optional[Pointer] = None
+    ring_slots: int = 0
+    ring_rows: int = 0
+    ring_readers: int = 0
 
     def __post_init__(self) -> None:
         if self.sf_vec_size <= 0:
@@ -112,6 +116,9 @@ class GluMxFp8Fc12SchedExtension:
             fc2_spin_threshold=fc2_spin_threshold,
             fc1_ready_counter_pointer=fc1_ready_counter_pointer,
             cluster_m=self.cluster_m,
+            ring_slots=self.ring_slots,
+            ring_rows=self.ring_rows,
+            ring_readers=self.ring_readers,
             fc2_ready_is_mask=self.fc2_ready_is_mask,
             weight_storage_mode=self.weight_storage_mode,
             weight_descriptor_workspace=weight_descriptor_workspace,
@@ -122,6 +129,16 @@ class GluMxFp8Fc12SchedExtension:
         # Cluster-granular token-block slot: dispatch_pull increments one counter per
         # cluster-level token block, so M-direction tiles fold by cluster_m.
         return work_tile.cumulative_token_block_count + work_tile.tile_m_idx // Int32(self.cluster_m)
+
+    @cute.jit
+    def fc2_readiness_counter_slot(self, work_tile_info: NonSwapAbFc12WorkTileInfo) -> Int32:
+        """Return the dense token-cell slot used by the FC1-to-FC2 completion counter."""
+        return self._counter_slot(work_tile_info)
+
+    @cute.jit
+    def fc2_readiness_counter_pointer_for_slot(self, counter_slot: Int32) -> Pointer:
+        """Return the FC1-to-FC2 completion counter pointer for one dense token-cell slot."""
+        return self.fc1_done_counter_pointer + counter_slot
 
     @cute.jit
     def prepare_work_tile(self, work_tile: NonSwapAbFc12WorkTileInfo) -> NonSwapAbFc12WorkTileInfo:
@@ -181,6 +198,18 @@ class GluMxFp8Fc12SchedExtension:
             )
 
     @cute.jit
+    def acquire_slot(self, work_tile: NonSwapAbFc12WorkTileInfo) -> None:
+        # Counters are per logical block, not per wrapped slot. FC2 contributes
+        # only after consuming its accumulator, hence after its final TMA read.
+        # Fence generic-proxy acquire against subsequent async-proxy overwrites.
+        block = self._counter_slot(work_tile)
+        if block >= Int32(self.ring_slots):
+            previous = self.fc1_done_counter_pointer + (block - Int32(self.ring_slots))
+            threshold = self.fc2_spin_threshold + Int32(self.ring_readers)
+            spin_wait(previous, lambda value: value >= threshold)
+            cute.arch.fence_proxy("async.global")
+
+    @cute.jit
     def get_gmem_tensor(
         self,
         tensor_name: TensorRole,
@@ -191,6 +220,12 @@ class GluMxFp8Fc12SchedExtension:
         expert_idx = work_tile_info.expert_idx
         data_token_offset = work_tile_info.cumulative_data_physical_row
         sf_token_offset = work_tile_info.cumulative_sf_physical_row
+        if cutlass.const_expr(self.ring_slots > 0 and tensor_name in ("d", "sfd", "fc2_activation", "fc2_activation_sf")):
+            # Offset only by positive, whole SF atoms. A wrapped expert
+            # cannot be represented by one affine expert-relative base.
+            slot = self._counter_slot(work_tile_info) % Int32(self.ring_slots)
+            data_token_offset = slot * Int32(self.ring_rows)
+            sf_token_offset = data_token_offset
 
         shape = gmem_tensor_in_moe_view.shape
         stride = gmem_tensor_in_moe_view.stride
@@ -247,7 +282,7 @@ class GluMxFp8Fc12SchedExtension:
             real = cute.domain_offset((data_token_offset, 0, 0), gmem_tensor_in_moe_view)
             return (_rewrite_tensor_shape(real, (shape[0], shape[1], c1)), None)
 
-        elif cutlass.const_expr(tensor_name == "d"):
+        elif cutlass.const_expr(tensor_name in ("d", "fc2_output")):
             real = cute.domain_offset((data_token_offset, 0, 0), gmem_tensor_in_moe_view)
             return (_rewrite_tensor_shape(real, (shape[0], shape[1], c1)), None)
 

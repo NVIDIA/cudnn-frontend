@@ -66,14 +66,14 @@ backend even when its weights are MXFP8.
   or FC2 bulk stores, `token_in_flag_batch=1` and `epi_flag_batch` of
   `(1, 1)` or `(4, 2)`. Leave `group_hint` unset or use the resident cluster
   count. An explicit receive pool must fit all routes including padding.
-- With `batch_invariant=False`, only matching E4M3 is supported. SM107
-  supports inference and training, SM100 supports training only, and SM103
-  requires batch invariance. The same H, I, EP and top-k placement limits
-  apply. Combine may use BF16 or MXFP8 with BF16 output.
-- Only SM107 with E4M3 supports `training_wgrad` and
-  [fused Combine–WGrad](#fused-backward-and-wgrad).
-  Other matching MXFP8 configurations can use the operands produced by
-  training forward and backward with a separate grouped WGrad.
+- With `batch_invariant=False`, only matching E4M3 (and Blackwell W4A8
+  `MXFP4_MXFP8`) is supported. SM107 supports inference and training, while
+  Blackwell SM100 and SM103 support training. The same H, I, EP and top-k
+  placement limits apply. Combine may use BF16 or MXFP8 with BF16 output.
+- SM107 with E4M3 supports `training_wgrad` and
+  [fused Combine–WGrad](#rubin-fused-backward-and-wgrad). Blackwell SM100 and SM103
+  support `training_wgrad` for MXFP8 E4M3 and W4A8 operands via the Blackwell
+  grouped WGrad kernel, plus W4A8 `enable_inline_wgrad`.
 - Rubin Shared Expert training forward accepts EP4 or EP32
   in a direct NVLink domain, including EP4 across hosts. It requires public
   CuTe DSL 4.8.1 or 4.9.0 with the CUDA 13 compiler, mixed CGA with
@@ -90,11 +90,11 @@ backend even when its weights are MXFP8.
   for both off and rank. Ordinary backward uses external push and reduction
   with a symmetric landing buffer. Fused backward uses the existing WGrad
   consumer. Both paths passed tests at EP1, EP2, EP4, EP8 and EP16.
-- Blackwell backward uses epilogue combine. Rank deduplication requires
-  the DS3 preset on SM100 with the qualified EP4 workload, MXFP8 combine
-  and `batch_invariant=False`. SM103 requires BF16 combine and cannot use DS3.
-- Rank input deduplication requires a full-topology receive pool and fewer
-  than `2**22` required padded rows.
+- Blackwell backward uses epilogue combine. Rank deduplication uses the
+  `"rank_dedup"` preset (alias `"ds3_ep4_pattern"`), supporting BF16 and
+  MXFP8 combine on SM100 and SM103 when `intermediate_size <= 3840`.
+- For rank input deduplication, the frontend requires a receive pool that
+  fits all padded routes and contains fewer than `2**22` rows.
 - Forward `fc2_bulk_store` requires `hidden_size % 256 == 0`. Explicit
   depths are limited to 4 stages for BF16 combine or 2 for MXFP8 combine
   under `epi_warps`, and 8 under dispatch token-back. SM100 requires MXFP8
@@ -277,6 +277,12 @@ padding row the producers write has a zero payload and finite scales.
 
 ### Training WGrad
 
+Blackwell uses the grouped CuTe DSL WGrad kernels for MXFP8 E4M3 and W4A8.
+Contiguous W4A8 can keep the operands in the plan with
+[`enable_inline_wgrad=True`](../../../../docs/operations/moe_ep.md#w4a8-inline-wgrad).
+
+#### Rubin WGrad
+
 `mxfp8/_wgrad_compile.py` runs the vendored Rubin MXFP8 WGrad kernel
 (`BlockScaledMoeWgradKernel`) over those operands in place, one launch per
 GEMM.
@@ -300,7 +306,7 @@ descriptor overrides (`_cutedsl.rubin_wgrad_cutedsl_error`). Kernels compile
 lazily per output specialization through `aot_compile()` (dynamic token
 extent), and a first compile during capture raises.
 
-### Fused backward and WGrad
+### Rubin fused backward and WGrad
 
 `training_backward_with_wgrad` requires CuTe DSL Rubin TMA overrides, a
 CUDA 13.4 or newer compiler, contiguous native E4M3 weights,

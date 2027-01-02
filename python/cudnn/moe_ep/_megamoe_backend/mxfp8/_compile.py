@@ -11,7 +11,7 @@ from typing import Any
 
 import torch
 
-from ..._config import ResolvedMoeEpConfig
+from ..._config import ResolvedMoeEpConfig, _fits_rank_dedup
 from .._plan import PreparedResources
 from .._workspace import WorkspaceRequirements
 from ._adapter import Mxfp8LaunchInputs
@@ -50,6 +50,7 @@ class PreparedMxfp8Kernel:
     local_workspace_zero_bytes: int
     shared_workspace_zero_bytes: int
     shared_expert: Any = None
+    backward_state_offset: int | None = None
 
 
 @dataclass(frozen=True)
@@ -161,13 +162,16 @@ def prepare_kernel(
     *,
     architecture: tuple[int, int],
     shared_expert_token_back_warps: int | None = None,
+    backward_state_bytes: int = 0,
 ) -> PreparedMxfp8Kernel:
     """Instantiate the kernel and derive exact allocation requirements."""
 
     from ..cutedsl_src.quant_def import CombineFormat
-    from ._formats import operand_dtype, operand_quant_kind
+    from ._formats import operand_dtype, operand_quant_kind, weight_operand_dtype
 
     kernel_architecture = architecture_for(architecture, batch_invariant=config.batch_invariant)
+    if config.operand_format._is_w4a8 and not kernel_architecture.supports_w4a8:
+        raise NotImplementedError(f"MoeEp MegaMoE operand_format='mxfp4_mxfp8' is not supported on {kernel_architecture.name}")
     kernel_class = kernel_architecture.forward_kernel_class()
 
     options = dict(
@@ -192,6 +196,11 @@ def prepare_kernel(
         fc2_use_bulk=config.fc2_use_bulk,
         enable_col_quant=config.enable_col_quant,
         weight_storage_mode=config.weight_storage_mode,
+        **(
+            {"weight_dtype": weight_operand_dtype(config.operand_format), "bf16_swiglu_io": config.bf16_swiglu_io, "rank_bf16": config.rank_bf16}
+            if config.operand_format._is_w4a8
+            else {}
+        ),
     )
     if config.fc2_tma_stages is not None:
         options["fc2_tma_stages"] = config.fc2_tma_stages
@@ -201,6 +210,10 @@ def prepare_kernel(
         preferred_cluster_count=config.preferred_cluster_count,
         fallback_cluster_count=config.fallback_cluster_count,
     )
+    if config.fc1_pass != "save" and (not config.operand_format._is_w4a8 or config.schedule_mode != "phase_interleave"):
+        raise ValueError("FC1 checkpointing requires W4A8 phase_interleave")
+    if config.fc1_ring_slots and config.schedule_mode != "phase_interleave":
+        raise ValueError("fc1_ring_slots requires phase_interleave training forward")
     if kernel_architecture.supports_forward_schedule_options:
         options.update({name: value for name, value in schedule_kwargs.items() if value is not None})
         # The fused requantizer writes K-major columns. FE WGrad needs token-major rows.
@@ -209,6 +222,60 @@ def prepare_kernel(
             # Backward reconstructs the route order to read saved FC1 rows. Match its
             # router geometry even when forward would automatically use smaller CTAs.
             options["router_max_cta_capacity"] = None
+    elif (
+        kernel_architecture.supports_forward_phase_interleave
+        and config.schedule_mode == "phase_interleave"
+        and config.fallback_cluster_shape_mn is None
+        and config.preferred_cluster_count is None
+        and config.fallback_cluster_count is None
+    ):
+        # Blackwell forward rolling phase-interleave bundle: deferred consumer
+        # admission, M16 FC2 traversal, direct FC1/C stores for deeper A/B
+        # pipelining (5x6), warpgroup register rebalance, and rank input dedup
+        # when all padded routes fit within the frontend limits.
+        capacity = resolved_config.receive_capacity
+        rows = capacity.physical_recv_pool_rows
+        use_rank_dedup = (
+            not config.batch_invariant
+            and config.flag_batch == 1
+            and rows >= capacity.training_required_padded_rows
+            and _fits_rank_dedup(rows, capacity.training_sf_pool_rows)
+        )
+        # A ring needs a bounded producer lead. Ring-bounded deferred admission
+        # gates FC1 claims against the live FC2 claim counter (falling back to
+        # FC2 when at the lead limit), preserving M16 + deferred admission
+        # without stalling the pipeline.
+        from ..cutedsl_src.kernel_src.schedulers.fc12_scheduler import minimum_phase_interleave_ring_token_blocks
+
+        slots = 0
+        if config.fc1_ring_slots != 0:
+            tile_m, tile_n, _ = config.mma_tiler_mnk
+            schedule = dict(
+                blocks_fc1=(2 * config.intermediate + tile_n - 1) // tile_n,
+                blocks_fc2=(config.hidden + tile_n - 1) // tile_n,
+                launch_cluster_cnt_merge_as_preferred=config.launch_cluster_count,
+            )
+            minimum = minimum_phase_interleave_ring_token_blocks(**schedule, hint=0, fc2_m_group=16)
+            candidate = max(64, minimum + 24) if config.fc1_ring_slots is None else max(minimum, config.fc1_ring_slots)
+            if candidate * tile_m < config.physical_recv_pool_size:
+                slots = candidate
+        # All requested floors resolving to one layout share the JIT key.
+        config = replace(config, fc1_ring_slots=slots)
+        options.update(
+            ring_slots=slots,
+            fc1_pass=config.fc1_pass,
+            schedule_mode="phase_interleave",
+            phase_interleave_prologue_tiles=0,
+            phase_interleave_defer_consumers_until_full=True,
+            phase_interleave_fuse_ready_probe_and_producer_claim=True,
+            fc2_m_group=16,
+            use_stg_fc1=True,
+            use_stg_fc1_c=config.generate_c,
+            epi_reg_cnt=256,
+            task_reg_cnt=72,
+            input_dedup_mode="rank" if use_rank_dedup else "off",
+            token_in_async_flags=(config.flag_batch == 1),
+        )
     elif schedule_kwargs != dict(
         schedule_mode="grouped",
         fallback_cluster_shape_mn=None,
@@ -217,6 +284,8 @@ def prepare_kernel(
     ):
         # The tuning check declines these before preparation; keep the kernel from silently dropping them.
         raise NotImplementedError(f"MoeEp MegaMoE forward schedule options {schedule_kwargs} are not supported on " f"{kernel_architecture.name}")
+    if backward_state_bytes:
+        options["backward_state_bytes"] = backward_state_bytes
 
     shared_expert = None
     if config.batch_invariant:
@@ -366,6 +435,7 @@ def prepare_kernel(
         local_workspace_zero_bytes=int(local_zero_bytes),
         shared_workspace_zero_bytes=int(shared_zero_bytes),
         shared_expert=shared_expert,
+        backward_state_offset=int(device_workspace.offset(kernel.backward_state_region)) if backward_state_bytes else None,
     )
 
 
@@ -381,27 +451,30 @@ def compile_or_get(
             prepared.architecture,
             signature,
         ),
+        prepared.backward_state_offset,
+        int(getattr(prepared.kernel, "backward_state_bytes", 0)),
     )
     with _COMPILE_LOCK:
         cached = _COMPILE_CACHE.get(key)
         if cached is not None:
             return cached
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("MXFP8 kernel must be compiled before CUDA graph capture")
+        with torch.cuda.device(prepared.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("MXFP8 kernel must be compiled before CUDA graph capture")
 
-        compile_kwargs = build_runtime_kwargs(
-            inputs,
-            resources,
-            weight_storage_mode=prepared.config.weight_storage_mode,
-        )
-        compiled = CompiledMxfp8Kernel(
-            key=key,
-            callable=_compile_kernel(prepared.kernel, compile_kwargs),
-            fingerprint=build_kernel_fingerprint(
-                prepared,
-                signature,
-            ),
-        )
+            compile_kwargs = build_runtime_kwargs(
+                inputs,
+                resources,
+                weight_storage_mode=prepared.config.weight_storage_mode,
+            )
+            compiled = CompiledMxfp8Kernel(
+                key=key,
+                callable=_compile_kernel(prepared.kernel, compile_kwargs),
+                fingerprint=build_kernel_fingerprint(
+                    prepared,
+                    signature,
+                ),
+            )
         _COMPILE_CACHE[key] = compiled
         return compiled
 

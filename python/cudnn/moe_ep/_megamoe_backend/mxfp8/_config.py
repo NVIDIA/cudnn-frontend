@@ -138,6 +138,11 @@ class Mxfp8KernelConfig:
     batch_invariant: bool = False
     operand_format: MoeFormat = MoeFormat.MXFP8
     dfc2_role_clusters: int | None = None
+    fc1_ring_slots: int | None = 0
+    fc1_pass: Literal["save", "checkpoint", "recompute"] = "save"
+    bf16_swiglu_io: bool = False
+    dgrad_ring_slots: int | None = 0
+    rank_bf16: bool = False
 
     def __post_init__(self) -> None:
         if self.physical_recv_pool_size <= 0:
@@ -213,7 +218,7 @@ class Mxfp8KernelConfig:
         else:
             tuning = public.training_backward_tuning
         backward = phase == "training_backward"
-        dgrad_optimization = tuning.dgrad_optimization if backward else "baseline"
+        dgrad_optimization = tuning._kernel_dgrad_optimization if backward else "baseline"
         token_padding_block = 128 if training else parallel.token_padding_size
         sf_padding_block = 128 if training else parallel.sf_padding_size
         receive_capacity = config.receive_capacity
@@ -254,9 +259,12 @@ class Mxfp8KernelConfig:
             top_k=model.top_k,
             max_tokens_per_rank=parallel.max_tokens_per_rank,
             gate_up_clamp=data_path.gate_up_clamp,
+            bf16_swiglu_io=data_path.swiglu_io_precision == "bf16",
+            rank_bf16=data_path.combine_reduction == "rank_bf16" and topology.ep_size > 1,
             batch_invariant=public.batch_invariant and not backward,
             operand_format=data_path.operand_format,
             generate_c=training,
+            fc1_ring_slots=(data_path.fc1_ring_slots if phase == "training_forward" and data_path.operand_format._is_w4a8 else 0),
             physical_recv_pool_size=physical_recv_pool_size,
             max_recv_size_per_rank=receive_capacity.raw_route_count,
             # Token communication must always complete its publish/tail protocol.
@@ -283,6 +291,7 @@ class Mxfp8KernelConfig:
             fc2_use_bulk=fc2_use_bulk,
             fc2_tma_stages=fc2_tma_stages,
             dgrad_optimization=dgrad_optimization,
+            dgrad_ring_slots=data_path.dgrad_ring_slots if backward else 0,
             schedule_mode=schedule_mode,
             fallback_cluster_shape_mn=fallback_cluster_shape_mn,
             preferred_cluster_count=preferred_cluster_count,
@@ -381,9 +390,10 @@ class Mxfp8KernelConfig:
         """Return a pointer/stream-independent in-process JIT cache key."""
 
         canonical_device = torch.device(device)
+        dev_idx = torch.cuda.current_device() if canonical_device.type == "cuda" and canonical_device.index is None else canonical_device.index
         return (
             self,
-            canonical_device.index,
+            dev_idx,
             architecture,
             layout_signature,
         )

@@ -1844,7 +1844,7 @@ def _run_ds3_profile(args, grad_output, weights, *, device, ep_group, profile):
 
 
 def _check_ds3_profiles(outputs, resolved, expected) -> None:
-    from cudnn.moe_ep._megamoe_backend.mxfp8._arch import BLACKWELL_SM100, architecture_for
+    from cudnn.moe_ep._megamoe_backend.mxfp8._arch import architecture_for
     from cudnn.moe_ep._megamoe_backend.mxfp8._backward_compile import (
         _BLACKWELL_RESOLVED_DGRAD_PROFILES,
         _RESOLVED_DGRAD_PROFILES,
@@ -1857,7 +1857,7 @@ def _check_ds3_profiles(outputs, resolved, expected) -> None:
     # silently fall back. On Blackwell this includes the upstream preset name, which
     # becomes ds3_ep4_v1_custom when the preset resolves with overrides.
     architecture = architecture_for(torch.cuda.get_device_capability())
-    contract = _BLACKWELL_RESOLVED_DGRAD_PROFILES if architecture is BLACKWELL_SM100 else _RESOLVED_DGRAD_PROFILES
+    contract = _BLACKWELL_RESOLVED_DGRAD_PROFILES if architecture.uses_blackwell_dgrad else _RESOLVED_DGRAD_PROFILES
     for profile in _DS3_DGRAD_PROFILES:
         actual = {name: resolved[profile][name] for name in contract[profile]}
         assert actual == contract[profile], f"{profile} resolved to {actual!r}, expected {contract[profile]!r}"

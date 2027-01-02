@@ -66,6 +66,9 @@ class DgluMxFp8Fc12SchedExtension(GluMxFp8Fc12SchedExtension):
             fc1_ready_counter_pointer=fc1_ready_counter_pointer,
             cluster_m=self.cluster_m,
             fc2_ready_is_mask=self.fc2_ready_is_mask,
+            ring_slots=self.ring_slots,
+            ring_rows=self.ring_rows,
+            ring_readers=self.ring_readers,
             weight_storage_mode=self.weight_storage_mode,
             weight_descriptor_workspace=weight_descriptor_workspace,
             expert_token_sizes=expert_token_sizes,
@@ -97,18 +100,6 @@ class DgluMxFp8Fc12SchedExtension(GluMxFp8Fc12SchedExtension):
             self.fc1_ready_counter_pointer
             + self.fc1_input_readiness_counter_slot(work_tile_info)
         )
-
-    @cute.jit
-    def fc2_readiness_counter_slot(
-        self, work_tile_info: NonSwapAbFc12WorkTileInfo
-    ) -> Int32:
-        """Return the dense token-cell slot used by the dFC2 ready mask."""
-        return self._counter_slot(work_tile_info)
-
-    @cute.jit
-    def fc2_readiness_counter_pointer_for_slot(self, counter_slot: Int32) -> Pointer:
-        """Return the dFC2 ready-mask pointer for one dense token-cell slot."""
-        return self.fc1_done_counter_pointer + counter_slot
 
     @cute.jit
     def fc2_readiness_counter_pointer(
