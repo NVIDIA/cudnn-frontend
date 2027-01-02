@@ -1246,21 +1246,14 @@ Use `--repack` to include layout conversion from pre-quantized weights.
 
 #### Discrete expert allocations
 
-Training also accepts weights whose experts live in independent allocations.
-Bind this compile-time ABI explicitly:
+For independently allocated experts, set `MoeEpConfig.training_weight_storage_mode`
+to `MoeEpNativeWeightStorageMode.DISCRETE` on every rank before constructing
+the operator. Both training autotuners and `prepare_training` use this mode.
 
 ```python
-from cudnn import (
-    MoeEpNativeDiscreteBackwardWeights,
-    MoeEpNativeDiscreteForwardWeights,
-    MoeEpNativeDiscreteWeight,
-    MoeEpNativeWeightStorageMode,
-)
+from cudnn import MoeEpNativeDiscreteForwardWeights, MoeEpNativeDiscreteWeight, MoeEpNativeWeightLayout
 
-# Construct this op with
-# training_weight_storage_mode=MoeEpNativeWeightStorageMode.DISCRETE.
 requirements = op.prepare_training(device=device)
-
 native_fw = MoeEpNativeDiscreteForwardWeights(
     fc1=MoeEpNativeDiscreteWeight(
         fc1_payload_ptrs, fc1_scale_ptrs,
@@ -1273,58 +1266,38 @@ native_fw = MoeEpNativeDiscreteForwardWeights(
 )
 ```
 
-For E5M2, pass `operand_format=MoeFormat.MXFP8_E5M2` on each
-`MoeEpNativeDiscreteWeight`. For Blackwell W4A8, pass
-`operand_format=MoeFormat.MXFP4_MXFP8` with the W4A8 layout IDs
-(`FORWARD_FC1_W4A8_GATE_UP_INTERLEAVED_32_V1`, `FORWARD_FC2_W4A8_K_MAJOR_V1`,
-`BACKWARD_W2_W4A8_DGRAD_NK_ROW_MAJOR_V1`, and
-`BACKWARD_W1_W4A8_DGRAD_GATE_UP_INTERLEAVED_32_NK_ROW_MAJOR_V1`). The pointer
-tables themselves contain only addresses. The default format for discrete
-weights is E4M3.
+Build the backward bundle with `MoeEpNativeDiscreteBackwardWeights`. Choose
+the layout IDs and physical storage for each expert by operand format.
 
-Build the backward bundle analogously with
-`MoeEpNativeDiscreteBackwardWeights` and the discrete-only
-`BACKWARD_W2_DGRAD_NK_ROW_MAJOR_V1` and
-`BACKWARD_W1_DGRAD_GATE_UP_INTERLEAVED_32_NK_ROW_MAJOR_V1` layout IDs. These
-IDs are intentionally distinct from the contiguous transpose IDs: the
-upstream pointer-table kernel has no stride argument and interprets each
-payload physically as row-major GEMM `(N, K)`.
+- **MXFP8** defaults to E4M3. For E5M2, set `operand_format=MoeFormat.MXFP8_E5M2`
+  on each weight. The kernel takes no payload strides. Forward FC1 and FC2
+  use row-major `(2I, H)` and `(H, I)`, equivalent to the V1 K-major views.
+  Backward uses the discrete-only IDs `BACKWARD_W2_DGRAD_NK_ROW_MAJOR_V1`
+  and `BACKWARD_W1_DGRAD_GATE_UP_INTERLEAVED_32_NK_ROW_MAJOR_V1` for
+  row-major `(I, H)` and `(H, 2I)` respectively. Interleave gate and up in
+  strips of 32 and use the matching atom-blocked V1 scales.
+- **Blackwell W4A8** uses `operand_format=MoeFormat.MXFP4_MXFP8` and the
+  [packed byte shapes and scale counts](#already-quantized-inputs) above.
+  Discrete and contiguous weights use the same four layout IDs
+  `FORWARD_FC1_W4A8_GATE_UP_INTERLEAVED_32_V1`, `FORWARD_FC2_W4A8_K_MAJOR_V1`,
+  `BACKWARD_W2_W4A8_DGRAD_NK_ROW_MAJOR_V1` and
+  `BACKWARD_W1_W4A8_DGRAD_GATE_UP_INTERLEAVED_32_NK_ROW_MAJOR_V1`.
 
-The per-expert discrete payload contracts are:
+Each `payload_ptrs` and `scale_ptrs` table must be contiguous CUDA
+`torch.int64[E_local]` and 8-byte aligned. Each entry must point to one
+256-byte aligned expert allocation. Callers guarantee layout, dtype, extent
+and non-aliasing. The kernel consumes all four tables directly.
 
-- forward FC1: physical `(2I, H)` row-major, equivalent to the V1
-  `(H, 2I)` K-major view; gate/up uses 32-column strips;
-- forward FC2: physical `(H, I)` row-major, equivalent to the V1
-  `(I, H)` K-major view;
-- backward W2 dgrad: physical `(I, H)` row-major;
-- backward W1 dgrad: physical `(H, 2I)` row-major, with gate/up 32-column
-  strips along GEMM K.
+Both `validation_mode="strict"` and `"async"` check pointer values and
+alignment eagerly. Before capture, validate the same live table object,
+address and PyTorch version. Tables without version counters require checks
+on every eager call and cannot be captured in either mode. `"trusted"` checks
+only table structure.
 
-The scale pointee contracts remain the matching atom-blocked V1 layouts
-listed above. Each `payload_ptrs` and `scale_ptrs` value must be a contiguous CUDA
-`torch.int64[E_local]` table. The table address must be 8-byte aligned; every
-non-null pointee must be 256-byte aligned. MoeEP passes all four tables
-directly to the kernel and never allocates, copies, or refreshes them.
-
-Each pointee must describe one expert with the corresponding physical layout,
-dtype, and complete storage extent. Pointer tables
-cannot encode or prove those properties or pointee non-aliasing, so they are a
-caller contract.
-`validation_mode="strict"` checks non-null/alignment values eagerly and
-requires the same live table object, address, and PyTorch version to be
-validated before capture. Inference-mode tables without version counters are
-revalidated on every eager call and rejected during strict capture.
-`"trusted"` performs only structural table checks.
-
-The caller owns the tables and all pointees through kernel completion. For CUDA Graph,
-their addresses and allocations must remain live until the graph executable is
-destroyed. In-place optimizer updates are allowed. Any weight reallocation
-requires updating the table outside capture and warming up/capturing again;
-do not modify a table concurrently with a launch on another stream.
-
-Set `MoeEpConfig.training_weight_storage_mode` before constructing the
-operator. Both training autotune methods and `prepare_training` consume that
-single value, and every EP rank must configure the same mode.
+Keep tables and pointees alive through kernel completion and, for CUDA Graphs,
+until graph destruction. Weights may change in place. After reallocation,
+update the table outside capture, warm up and recapture. Never change a table
+while a launch on another stream is using it.
 
 ### MXFP8 training forward
 
