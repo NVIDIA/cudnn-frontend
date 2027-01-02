@@ -1728,8 +1728,9 @@ class ScoreGradSm90:
 
 def _compile_score_grad(topk: int):
     """Compile (or reuse) kernel 1 for one top-k width, from fake operands (R11)."""
-    if topk not in _score_grad_cute_cache:
-        _score_grad_cute_cache[topk] = cute.compile(
+    compile_key = (torch.cuda.current_device(), topk)
+    if compile_key not in _score_grad_cute_cache:
+        _score_grad_cute_cache[compile_key] = cute.compile(
             ScoreGradSm90(topk=topk),
             fake_cute_tensor(cutlass.Float32, 3),
             fake_cute_tensor(cutlass.Float32, 3),
@@ -1738,7 +1739,7 @@ def _compile_score_grad(topk: int):
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
             options=compile_options(),
         )
-    return _score_grad_cute_cache[topk]
+    return _score_grad_cute_cache[compile_key]
 
 
 def _score_grad_inplace_cute(
@@ -1754,15 +1755,16 @@ def _score_grad_inplace_cute(
         GradLoss = GradLoss.reshape(1)
 
     _, _, topk = AttnScore.shape
-    compiled = _compile_score_grad(topk)
-    s = _resolve_stream(current_stream)
-    compiled(
-        AttnScore,
-        IndexScore,
-        GradLoss,
-        cutlass.Float32(float(grad_scale)),
-        s,
-    )
+    s = _resolve_stream(current_stream, device=AttnScore.device)
+    with torch.cuda.device(AttnScore.device):
+        compiled = _compile_score_grad(topk)
+        compiled(
+            AttnScore,
+            IndexScore,
+            GradLoss,
+            cutlass.Float32(float(grad_scale)),
+            s,
+        )
 
 
 def _score_grad_inplace(
@@ -1837,11 +1839,11 @@ def _build_cute_dsl_kernel(
         deterministic_dk_planes=deterministic_dk_planes,
     )
 
-    # Only params that change the generated code (mirrors forward _interface.py).
-    # ``seqlen``/``seqlen_k``/``sm_scale`` are NOT keyed: they're forwarded as
-    # runtime ``cutlass.Int32``/``Float32`` args below (seqlen* unused on the
-    # sparse path).
-    compile_key = (heads, dim, topk, block_I, topk_indices_global, deterministic, deterministic_dk_planes)
+    # Only params that change the generated code (mirrors forward _interface.py)
+    # plus CUDA device ordinal (Rule 4). ``seqlen``/``seqlen_k``/``sm_scale`` are
+    # NOT keyed: they're forwarded as runtime ``cutlass.Int32``/``Float32`` args
+    # below (seqlen* unused on the sparse path).
+    compile_key = (torch.cuda.current_device(), heads, dim, topk, block_I, topk_indices_global, deterministic, deterministic_dk_planes)
 
     def _ensure_compiled():
         """Compile (or reuse) the GEMM (kernel 2) from fake operands (R11).
@@ -1890,9 +1892,11 @@ def _build_cute_dsl_kernel(
         current_stream=None,
     ):
         """Run only kernel 2 (GEMM). Caller must have run kernel 1 and zeroed dIndexK_f32."""
-        s = _resolve_stream(current_stream)
+        s = _resolve_stream(current_stream, device=IndexQ.device)
         _ensure_compiled()
-        total_rows = int(IndexQ.shape[0] * IndexQ.shape[1])
+        runtime_seqlen = int(IndexQ.shape[1])
+        runtime_seqlen_k = int(IndexK.shape[1])
+        total_rows = int(IndexQ.shape[0] * runtime_seqlen)
         row_bases = range(0, total_rows, deterministic_dk_planes) if deterministic else (0,)
         for row_base in row_bases:
             _compile_cache[compile_key](
@@ -1908,8 +1912,8 @@ def _build_cute_dsl_kernel(
                 s,
                 None,
                 None,
-                cutlass.Int32(seqlen),
-                cutlass.Int32(seqlen_k),
+                cutlass.Int32(runtime_seqlen),
+                cutlass.Int32(runtime_seqlen_k),
                 None,
                 cutlass.Int32(row_base),
             )
@@ -1932,18 +1936,19 @@ def _build_cute_dsl_kernel(
         # ``grad_scale`` is a host scalar (Python float) forwarded as a
         # runtime ``Float32`` arg to the score-grad kernel; changing it
         # across calls does not trigger recompilation.
-        s = _resolve_stream(current_stream)
+        s = _resolve_stream(current_stream, device=IndexQ.device)
         # Carve every caller-owned target before kernel 1 mutates AttnScore.
         # Deterministic execution always accumulates into fixed CTA-private
         # FP32 planes and folds them once in numeric plane order.
         if deterministic:
-            planes_bytes = deterministic_dk_planes_bytes(batch, seqlen_k, dim, deterministic_dk_planes)
+            runtime_batch, runtime_seqlen_k = int(IndexK.shape[0]), int(IndexK.shape[1])
+            planes_bytes = deterministic_dk_planes_bytes(runtime_batch, runtime_seqlen_k, dim, deterministic_dk_planes)
             carver = WorkspaceCarver(
                 workspace,
-                deterministic_dk_workspace_bytes(batch, seqlen_k, dim, deterministic_dk_planes),
+                deterministic_dk_workspace_bytes(runtime_batch, runtime_seqlen_k, dim, deterministic_dk_planes),
                 "IndexerBackward deterministic (sm90)",
             )
-            dIndexK_f32 = carver.take(planes_bytes // 4, torch.float32).view(deterministic_dk_planes, batch * seqlen_k, dim)
+            dIndexK_f32 = carver.take(planes_bytes // 4, torch.float32).view(deterministic_dk_planes, runtime_batch * runtime_seqlen_k, dim)
         elif dIndexK.dtype == torch.float32:
             dIndexK_f32 = dIndexK
         else:
@@ -1973,7 +1978,7 @@ def _build_cute_dsl_kernel(
         if deterministic:
             reduce_deterministic_dk(dIndexK_f32, dIndexK, deterministic_dk_planes, current_stream)
         elif dIndexK_f32 is not dIndexK:
-            with _torch_stream_context(current_stream):
+            with _torch_stream_context(current_stream, dIndexK.device):
                 dIndexK.copy_(dIndexK_f32)
 
     def _precompile(d_index_k_dtype: torch.dtype):

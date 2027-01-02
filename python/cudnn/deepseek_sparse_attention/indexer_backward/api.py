@@ -23,14 +23,16 @@ the requested output dtype.
 
 from __future__ import annotations
 
-import contextlib
+from collections import OrderedDict
 import math
+from numbers import Integral
+import threading
 from typing import Optional
 
 import torch
 import cuda.bindings.driver as cuda
 
-from cudnn._torch_stream import contiguous_on_stream, copy_into_on_stream
+from cudnn._torch_stream import contiguous_on_stream, copy_into_on_stream, device_context, record_streams
 from cudnn.api_base import APIBase, TupleDict, WorkspaceCarver, ws_align
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, memset_zero_async
 from cudnn.tensor_adapter import canonicalize_unit_dim_strides
@@ -40,17 +42,96 @@ from cudnn.deepseek_sparse_attention.utils.runtime import (
     validate_q_causal_offsets,
 )
 
-from .dense_indexer_backward_sm100 import dense_indexer_backward_sm100
-from .dense_indexer_backward_sm90 import dense_indexer_backward_sm90
-from .deterministic_dk_sm100 import (
+from ._policy import (
     DEFAULT_DK_PLANES,
     INDEXER_BACKWARD_SM100_CAPABILITIES,
     deterministic_dk_producer_ctas,
     deterministic_dk_workspace_bytes,
     validate_deterministic_dk_plane_policy,
 )
-from .indexer_backward_sm100 import indexer_backward_sm100
-from .indexer_backward_sm90 import indexer_backward_sm90
+
+_CACHE_MAXSIZE = 256
+_CACHE_LOCK = threading.Lock()
+_TENSOR_ALIGN_BYTES = 16
+_GRAD_LOSS_ALIGN_BYTES = 4
+
+
+def _indexer_backward_sm100_factory():
+    """Import the SM100 sparse backward kernel module lazily (Rule 7)."""
+    from .indexer_backward_sm100 import indexer_backward_sm100
+
+    return indexer_backward_sm100
+
+
+def _indexer_backward_sm90_factory():
+    """Import the SM90 sparse backward kernel module lazily (Rule 7)."""
+    from .indexer_backward_sm90 import indexer_backward_sm90
+
+    return indexer_backward_sm90
+
+
+def _dense_indexer_backward_sm100_factory():
+    """Import the SM100 dense backward kernel module lazily (Rule 7)."""
+    from .dense_indexer_backward_sm100 import dense_indexer_backward_sm100
+
+    return dense_indexer_backward_sm100
+
+
+def _dense_indexer_backward_sm90_factory():
+    """Import the SM90 dense backward kernel module lazily (Rule 7)."""
+    from .dense_indexer_backward_sm90 import dense_indexer_backward_sm90
+
+    return dense_indexer_backward_sm90
+
+
+def _check_stored_values(tensor: torch.Tensor, name: str) -> None:
+    """Reject lazy negative views and storage-free zero tensors before raw pointer launch (Rule 1)."""
+    if tensor.is_neg():
+        raise ValueError(f"{name} is a lazy negative view (Tensor.is_neg()); call resolve_neg() before execute()")
+    if tensor._is_zerotensor():
+        raise ValueError(f"{name} is a zero tensor without backing storage; pass materialized storage to execute()")
+
+
+def _validate_positive_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return int(value)
+
+
+def _canonical_contiguous_stride(shape: tuple[int, ...]) -> tuple[int, ...]:
+    strides = [0] * len(shape)
+    running = 1
+    for i in range(len(shape) - 1, -1, -1):
+        strides[i] = running
+        running *= shape[i]
+    return tuple(strides)
+
+
+def _canonicalize_contiguous_view(tensor: torch.Tensor) -> torch.Tensor:
+    """Zero-copy canonical row-major stride view for a validated contiguous tensor."""
+    shape = tuple(tensor.shape)
+    if tuple(tensor.stride()) == _canonical_contiguous_stride(shape):
+        return tensor
+    return tensor.view(-1).view(shape)
+
+
+def _device_sm_count(device: torch.device) -> int:
+    return int(torch.cuda.get_device_properties(device).multi_processor_count)
+
+
+def _use_persistent_regime(
+    capability: tuple[int, int],
+    topk: int,
+    total_rows: int,
+    deterministic: bool,
+    sm_count: Optional[int],
+) -> bool:
+    """Mirror IndexerBackwardSm100's persistent-grid specialization (False on SM90)."""
+    if capability[0] == 9:
+        return False
+    if deterministic:
+        return True
+    return topk in (128, 256, 384, 512) and (topk == 512 or (sm_count is not None and total_rows > sm_count))
 
 
 def _validate_grad_loss_tensor(grad_loss: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -58,16 +139,20 @@ def _validate_grad_loss_tensor(grad_loss: torch.Tensor, device: torch.device) ->
         raise TypeError("grad_loss must be a torch.Tensor")
     if grad_loss.numel() != 1 or grad_loss.dtype != torch.float32 or grad_loss.device != device:
         raise ValueError(f"grad_loss must be a single-element float32 tensor on {device}")
+    _check_stored_values(grad_loss, "grad_loss")
+    if grad_loss.data_ptr() % _GRAD_LOSS_ALIGN_BYTES != 0:
+        raise ValueError(f"grad_loss must be {_GRAD_LOSS_ALIGN_BYTES}-byte aligned; got data_ptr=0x{grad_loss.data_ptr():x}")
     return grad_loss.detach().view(1)
 
 
-def _validate_deterministic_workspace_disjoint(workspace: torch.Tensor, required: int, **operands: torch.Tensor) -> None:
-    """Reject overlap between the live deterministic scratch and any operand.
+def _validate_workspace_disjoint(workspace: torch.Tensor, required: int, owner: str, **operands: torch.Tensor) -> None:
+    """Reject missing, undersized, or aliased live scratch before any operand is mutated.
 
     Only the ``required``-byte prefix is live scratch. This permits disjoint
     views of one allocation and avoids treating empty tensors as aliases.
     """
-    WorkspaceCarver(workspace, required, "deterministic IndexerBackward")
+    WorkspaceCarver(workspace, required, owner)
+    _check_stored_values(workspace, "workspace")
     workspace_begin = workspace.data_ptr()
     workspace_end = workspace_begin + required
     for name, tensor in operands.items():
@@ -76,7 +161,12 @@ def _validate_deterministic_workspace_disjoint(workspace: torch.Tensor, required
         tensor_begin = tensor.data_ptr()
         tensor_end = tensor_begin + tensor.numel() * tensor.element_size()
         if workspace_begin < tensor_end and tensor_begin < workspace_end:
-            raise ValueError(f"deterministic IndexerBackward workspace must not overlap {name}")
+            raise ValueError(f"{owner} workspace must not overlap {name}")
+
+
+def _validate_deterministic_workspace_disjoint(workspace: torch.Tensor, required: int, **operands: torch.Tensor) -> None:
+    """Reject overlap between the live deterministic scratch and any operand."""
+    _validate_workspace_disjoint(workspace, required, "deterministic IndexerBackward", **operands)
 
 
 def _contiguous_input(tensor: torch.Tensor, stream) -> torch.Tensor:
@@ -212,11 +302,14 @@ class IndexerBackward(APIBase):
 
     Staged pipeline that ``execute`` runs, in order:
 
-    1. Runtime signature re-validation of the tensors against the descriptors
-       captured at plan-build time (dtype, shape, and stride/layout),
-       *before* any kernel launch — kernel 1 overwrites ``attn_score`` in
-       place, so a mismatched reuse of an exported plan must raise here to
-       avoid a fail-dirty.
+    1. Runtime validation of all tensors against this plan's compiled
+       specialization (dtype, device, positive ``(B, S_q, S_k)`` extents,
+       fixed ``(H, D, topk)``, cross-tensor shapes, contiguity, 16-byte
+       pointer alignment, stored-value guards, and—for SM100-family
+       non-deterministic ``topk in {128, 256, 384}``—the persistent-grid
+       regime), *before* any kernel launch — kernel 1 overwrites
+       ``attn_score`` in place, so a mismatched reuse must raise here to avoid
+       a fail-dirty.
     2. Kernel 1 — in-place score-grad precompute (overwrites ``attn_score``
        with ``grad_signal`` and reads ``index_score`` without modifying it).
     3. fp32 dK accumulator zero-init — on SM100 ordinary execution folds this
@@ -226,10 +319,18 @@ class IndexerBackward(APIBase):
        ``d_index_k`` buffer instead accumulates into a ``B * S_k * D`` fp32
        view carved from the caller's ``workspace`` and receives a trailing cast
        (kernel 3; on SM100 the private accumulator is column-permuted and the
-       cast restores the natural order). ``scratch_workspace_bytes()`` is the size to allocate;
-       ``execute`` raises ``ValueError`` when it is non-zero and no workspace
-       is passed, before ``attn_score`` is touched.
+       cast restores the natural order). ``scratch_workspace_bytes(batch, seqlen_k)``
+       is the size to allocate (omitting both arguments returns the
+       construction-time sample size); ``execute`` raises ``ValueError`` when
+       required scratch is missing, undersized, or aliases an operand, before
+       ``attn_score`` is touched.
     4. Kernel 2 — warp-specialized backward GEMM producing the gradients.
+
+    A compiled plan can be reused across runtime ``(B, S_q, S_k)`` shapes that
+    share its compiled specialization (same device, dtypes, ``H``, ``D``,
+    ``topk``, ``sm_scale``, ``block_I``, ``topk_indices_global``,
+    ``deterministic``, ``deterministic_dk_planes``, and SM100 non-deterministic
+    ``topk in {128, 256, 384}`` persistent-grid regime ``B * S_q > sm_count``).
 
     On SM100, and in deterministic mode on SM90, the kernel accepts compact H32
     inputs and outputs. It executes an M64 tile internally: TMA
@@ -324,18 +425,14 @@ class IndexerBackward(APIBase):
         self.deterministic = bool(deterministic)
         self.deterministic_dk_planes = validate_deterministic_dk_plane_policy(self.deterministic, deterministic_dk_planes)
         self._plan_layout_validated = False
+        self._device_cap: Optional[tuple[int, int]] = None
+        self._sm_count: Optional[int] = None
+        self._use_persistent: Optional[bool] = None
 
     def _validate_plan_shapes_and_layout(self) -> None:
         """Semantic shape + layout validation of the plan's tensor descriptors.
 
-        Runs before kernel 1 overwrites ``attn_score`` in place.
-        ``check_support`` otherwise only checks dtypes and ``execute``'s
-        signature check only compares each runtime tensor against the recorded
-        descriptor, so without this a directly-built / first-call plan whose
-        ``d_weights`` / ``d_index_q`` / ``d_index_k`` / score / top-k shape is
-        already inconsistent with ``index_q`` would pass validation, kernel 1
-        would overwrite ``attn_score``, and only the GEMM would fault or corrupt
-        memory. The relationships enforced (per the API contract):
+        Runs before kernel 1 overwrites ``attn_score`` in place. Enforces:
 
           index_q      (B, S_q, H, D)      weights   (B, S_q, H)
           index_k      (B, S_k, D)         d_index_q == index_q.shape
@@ -346,12 +443,12 @@ class IndexerBackward(APIBase):
         kernel flattens ``index_k`` / ``d_index_k`` to ``(B*S_k, D)`` with a
         hard-coded ``(D, 1)`` stride and the backend GEMM/score-grad caches do
         not key the layout, so a consistently non-contiguous plan would be
-        addressed as if it were compact. This is validated on the descriptors,
-        which are re-checked against the runtime tensors by
-        ``_check_execute_signature`` (dtype/shape/stride).
+        addressed as if it were compact.
         """
         b, s_q, h, d = self.batch, self.seqlen, self.heads, self.head_dim
         s_k, topk = self.seqlen_k, self.topk
+        if b <= 0 or s_q <= 0 or s_k <= 0:
+            raise ValueError(f"IndexerBackward requires positive (B, S_q, S_k), got ({b}, {s_q}, {s_k})")
         q_shape = (b, s_q, h, d)
         w_shape = (b, s_q, h)
         k_shape = (b, s_k, d)
@@ -389,11 +486,28 @@ class IndexerBackward(APIBase):
         """Validate the common tensor contract and kernel envelope."""
         if self.deterministic:
             deterministic_dk_producer_ctas(self.batch * self.seqlen, self.deterministic_dk_planes)
-        # Deterministic plans read the plan's own device: their kernel is
-        # compiled under that device. The ordinary path keeps the current-device
-        # query, so it stays self-consistent with the sm90/sm100 factories,
-        # which check the current device themselves.
-        capability = torch.cuda.get_device_capability(self.iq_desc.device if self.deterministic else None)
+        self._value_error_if(
+            self.iq_desc.device.type != "cuda",
+            f"IndexerBackward requires CUDA tensors, got index_q on {self.iq_desc.device}",
+        )
+        all_descs = (
+            ("index_q", self.iq_desc),
+            ("weights", self.w_desc),
+            ("index_k", self.ik_desc),
+            ("d_index_q", self.diq_desc),
+            ("d_weights", self.dw_desc),
+            ("d_index_k", self.dik_desc),
+            ("attn_score", self.attn_desc),
+            ("index_score", self.idx_score_desc),
+            ("topk_indices", self.topk_desc),
+        )
+        prefix = "deterministic IndexerBackward" if self.deterministic else "IndexerBackward"
+        for name, desc in all_descs:
+            self._value_error_if(
+                desc.device != self.iq_desc.device,
+                f"{prefix} requires all tensors on one device: {name} is on {desc.device}, index_q on {self.iq_desc.device}",
+            )
+        capability = tuple(torch.cuda.get_device_capability(self.iq_desc.device))
         major, _ = capability
         self._value_error_if(
             self.deterministic and major != 9 and capability not in INDEXER_BACKWARD_SM100_CAPABILITIES,
@@ -407,8 +521,7 @@ class IndexerBackward(APIBase):
         )
         # Rule 7: decline a CuTe DSL below the runtime floor, or one without the
         # sm_107a target on SM107, by version here, before kernel 1 touches
-        # attn_score; the SM100 kernel builds its K loads on the TMA Gather4
-        # operation that every DSL at the floor ships.
+        # attn_score and before any kernel module is imported.
         dsl_error = cutedsl_requirement_error("IndexerBackward") or cutedsl_arch_requirement_error(capability)
         self._runtime_error_if(dsl_error is not None, dsl_error)
         if major == 9:
@@ -447,22 +560,6 @@ class IndexerBackward(APIBase):
             f"IndexerBackward requires a finite sm_scale > 0, got sm_scale={self.sm_scale}",
         )
         if self.deterministic:
-            deterministic_descs = (
-                ("index_q", self.iq_desc),
-                ("weights", self.w_desc),
-                ("index_k", self.ik_desc),
-                ("d_index_q", self.diq_desc),
-                ("d_weights", self.dw_desc),
-                ("d_index_k", self.dik_desc),
-                ("attn_score", self.attn_desc),
-                ("index_score", self.idx_score_desc),
-                ("topk_indices", self.topk_desc),
-            )
-            for name, desc in deterministic_descs:
-                self._value_error_if(
-                    desc.device != self.iq_desc.device,
-                    f"deterministic IndexerBackward requires all tensors on one device: {name} is on {desc.device}, index_q on {self.iq_desc.device}",
-                )
             self._value_error_if(
                 self.topk > 2048,
                 f"deterministic IndexerBackward requires topk <= 2048, got topk={self.topk}",
@@ -500,6 +597,10 @@ class IndexerBackward(APIBase):
         # ``attn_score``). Guards a directly-built / first-call plan whose output
         # or score shapes are inconsistent, or whose layout is non-compact.
         self._validate_plan_shapes_and_layout()
+        sm_count = None if major == 9 or self.deterministic or self.topk not in (128, 256, 384) else _device_sm_count(self.iq_desc.device)
+        self._device_cap = capability
+        self._sm_count = sm_count
+        self._use_persistent = _use_persistent_regime(capability, self.topk, self.batch * self.seqlen, self.deterministic, sm_count)
         self._is_supported = True
         return True
 
@@ -512,20 +613,20 @@ class IndexerBackward(APIBase):
         # compiles every kernel the plan launches from fake operands (R11), so
         # a compile failure can never surface after kernel 1 has overwritten
         # ``attn_score``. ``grad_scale`` and ``sm_scale`` stay runtime
-        # arguments. Deterministic plans build under the plan's device (their
-        # capability gate read it); the ordinary path follows the current
-        # device, as the factories' own architecture checks do.
-        if self.deterministic:
-            major, _ = torch.cuda.get_device_capability(self.iq_desc.device)
-            kernel_factory, extra, device_scope = (
-                indexer_backward_sm90 if major == 9 else indexer_backward_sm100,
-                {"deterministic": True, "deterministic_dk_planes": self.deterministic_dk_planes},
-                torch.cuda.device(self.iq_desc.device),
-            )
-        else:
-            major, _ = torch.cuda.get_device_capability()
-            kernel_factory, extra, device_scope = (indexer_backward_sm90 if major == 9 else indexer_backward_sm100), {}, contextlib.nullcontext()
-        with device_scope:
+        # arguments. Both ordinary and deterministic plans build under the
+        # plan's declared device (Rule 4 & Rule 5).
+        if not self._plan_layout_validated:
+            self._validate_plan_shapes_and_layout()
+        capability = tuple(torch.cuda.get_device_capability(self.iq_desc.device))
+        major, _ = capability
+        if self._use_persistent is None:
+            sm_count = None if major == 9 or self.deterministic or self.topk not in (128, 256, 384) else _device_sm_count(self.iq_desc.device)
+            self._device_cap = capability
+            self._sm_count = sm_count
+            self._use_persistent = _use_persistent_regime(capability, self.topk, self.batch * self.seqlen, self.deterministic, sm_count)
+        kernel_factory = _indexer_backward_sm90_factory() if major == 9 else _indexer_backward_sm100_factory()
+        extra = {"deterministic": True, "deterministic_dk_planes": self.deterministic_dk_planes} if self.deterministic else {}
+        with device_context(self.iq_desc.device):
             self._compiled_kernel = kernel_factory(
                 self.batch,
                 self.seqlen,
@@ -540,19 +641,115 @@ class IndexerBackward(APIBase):
             )
             self._compiled_kernel.precompile(self.dik_desc.dtype)
 
-    def scratch_workspace_bytes(self) -> int:
+    def scratch_workspace_bytes(self, batch: Optional[int] = None, seqlen_k: Optional[int] = None) -> int:
         """Return caller-owned scratch bytes for the selected dK policy.
 
-        Deterministic execution uses ``deterministic_dk_planes`` dense FP32 CTA
-        planes regardless of output dtype; ordinary execution needs one dense
-        accumulator only for a bf16 ``d_index_k``.
+        Defaults to the construction-time sample extents ``(self.batch, self.seqlen_k)``
+        when omitted; pass runtime ``(batch, seqlen_k)`` to size scratch for another
+        shape sharing this plan's compiled specialization. Deterministic execution
+        uses ``deterministic_dk_planes`` dense FP32 CTA planes regardless of output
+        dtype; ordinary execution needs one dense accumulator only for a bf16
+        ``d_index_k``.
         """
+        resolved_batch = self.batch if batch is None else _validate_positive_int(batch, "batch")
+        resolved_seqlen_k = self.seqlen_k if seqlen_k is None else _validate_positive_int(seqlen_k, "seqlen_k")
         if self.deterministic:
-            return deterministic_dk_workspace_bytes(self.batch, self.seqlen_k, self.head_dim, self.deterministic_dk_planes)
-        return 0 if self.dik_desc.dtype == torch.float32 else ws_align(self.batch * self.seqlen_k * self.head_dim * 4)
+            return deterministic_dk_workspace_bytes(resolved_batch, resolved_seqlen_k, self.head_dim, self.deterministic_dk_planes)
+        return 0 if self.dik_desc.dtype == torch.float32 else ws_align(resolved_batch * resolved_seqlen_k * self.head_dim * 4)
 
-    def _check_execute_signature(self, *entries) -> None:
-        _check_execute_signature("indexer_backward_wrapper", *entries)
+    def _validate_runtime_tensors(
+        self,
+        index_q: torch.Tensor,
+        weights: torch.Tensor,
+        index_k: torch.Tensor,
+        d_index_q: torch.Tensor,
+        d_weights: torch.Tensor,
+        d_index_k: torch.Tensor,
+        attn_score: torch.Tensor,
+        index_score: torch.Tensor,
+        topk_indices: torch.Tensor,
+    ):
+        """Validate runtime tensors against this plan's compiled specialization."""
+        device = self.iq_desc.device
+        for tensor, name, expected_ndim in (
+            (index_q, "index_q", 4),
+            (weights, "weights", 3),
+            (index_k, "index_k", 3),
+            (d_index_q, "d_index_q", 4),
+            (d_weights, "d_weights", 3),
+            (d_index_k, "d_index_k", 3),
+            (attn_score, "attn_score", 3),
+            (index_score, "index_score", 3),
+            (topk_indices, "topk_indices", 3),
+        ):
+            if tensor is None:
+                raise ValueError(f"IndexerBackward {name} is required")
+            if tensor.ndim != expected_ndim:
+                raise ValueError(f"IndexerBackward {name} must be {expected_ndim}D, got {tensor.ndim}D shape {tuple(tensor.shape)}")
+
+        b, s_q, h, d = (int(x) for x in index_q.shape)
+        s_k = int(index_k.shape[1])
+        topk = int(topk_indices.shape[-1])
+        if self.deterministic:
+            deterministic_dk_producer_ctas(b * s_q, self.deterministic_dk_planes)
+        elif b <= 0 or s_q <= 0:
+            raise ValueError(f"IndexerBackward requires positive (B, S_q), got ({b}, {s_q})")
+        if s_k <= 0:
+            raise ValueError(f"IndexerBackward requires positive S_k, got {s_k}")
+        if h != self.heads:
+            raise ValueError(f"IndexerBackward heads mismatch: this plan was compiled for H={self.heads}, got {h}")
+        if d != self.head_dim:
+            raise ValueError(f"IndexerBackward head_dim mismatch: this plan was compiled for D={self.head_dim}, got {d}")
+        if topk != self.topk:
+            raise ValueError(f"IndexerBackward topk mismatch: this plan was compiled for topk={self.topk}, got {topk}")
+
+        q_shape = (b, s_q, h, d)
+        w_shape = (b, s_q, h)
+        k_shape = (b, s_k, d)
+        score_shape = (b, s_q, topk)
+
+        entries = (
+            (index_q, self.iq_desc, "index_q", q_shape),
+            (weights, self.w_desc, "weights", w_shape),
+            (index_k, self.ik_desc, "index_k", k_shape),
+            (d_index_q, self.diq_desc, "d_index_q", q_shape),
+            (d_weights, self.dw_desc, "d_weights", w_shape),
+            (d_index_k, self.dik_desc, "d_index_k", k_shape),
+            (attn_score, self.attn_desc, "attn_score", score_shape),
+            (index_score, self.idx_score_desc, "index_score", score_shape),
+            (topk_indices, self.topk_desc, "topk_indices", score_shape),
+        )
+        canonical = []
+        for tensor, desc, name, expected_shape in entries:
+            if tensor.dtype != desc.dtype:
+                raise ValueError(
+                    f"{name} dtype mismatch: this plan was compiled for {desc.dtype}, got {tensor.dtype}. "
+                    "Build a new plan (or use indexer_backward_wrapper) for a different signature."
+                )
+            if tensor.device != device:
+                raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+            actual_shape = tuple(tensor.shape)
+            if actual_shape != expected_shape:
+                raise ValueError(f"{name} shape mismatch: expected {expected_shape}, got {actual_shape}.")
+            if not tensor.is_contiguous():
+                raise ValueError(
+                    f"{name} stride/layout mismatch: IndexerBackward requires contiguous tensors, "
+                    f"got shape {actual_shape} with stride {tuple(tensor.stride())}."
+                )
+            _check_stored_values(tensor, name)
+            if tensor.data_ptr() % _TENSOR_ALIGN_BYTES != 0:
+                raise ValueError(f"{name} must be {_TENSOR_ALIGN_BYTES}-byte aligned; got data_ptr=0x{tensor.data_ptr():x}")
+            canonical.append(_canonicalize_contiguous_view(tensor))
+
+        if self._use_persistent is not None:
+            runtime_use_persistent = _use_persistent_regime(self._device_cap, self.topk, b * s_q, self.deterministic, self._sm_count)
+            if runtime_use_persistent != self._use_persistent:
+                raise ValueError(
+                    f"IndexerBackward shape (B={b}, S_q={s_q}) has use_persistent={runtime_use_persistent}, "
+                    f"but this plan was compiled with use_persistent={self._use_persistent}"
+                )
+
+        return (b, s_q, s_k, *canonical)
 
     def execute(
         self,
@@ -572,52 +769,59 @@ class IndexerBackward(APIBase):
     ) -> None:
         """Run a compiled plan using caller-owned tensors and scratch.
 
-        This method allocates no device storage and revalidates the runtime
-        signature before launching. It overwrites ``attn_score`` with the
-        score gradient and preserves ``index_score``. ``workspace`` must cover
-        ``scratch_workspace_bytes()``; deterministic scratch must also be
-        disjoint from every operand. A warmed plan with stable outputs and
-        workspace is safe to capture and replay on ``current_stream``.
+        This method allocates no device storage and revalidates runtime tensors
+        against this plan's compiled specialization before launching. Runtime
+        ``(B, S_q, S_k)`` may vary as long as the compiled specialization matches
+        (including SM100 non-deterministic ``topk in {128, 256, 384}``
+        ``B * S_q > sm_count``). It overwrites ``attn_score`` with the score
+        gradient and preserves ``index_score``. ``workspace`` must cover
+        ``scratch_workspace_bytes(B, S_k)`` and its live prefix must be disjoint
+        from every operand. A warmed plan with stable outputs and workspace is
+        safe to capture and replay on ``current_stream``.
         """
         self._logger.debug("Entering execute")
-        # Stage 1: runtime signature re-validation against the descriptors
-        # captured at plan-build time, BEFORE any kernel launch. The plan is
-        # specialized to the sample dtypes and shapes. Kernel 1 overwrites
-        # ``attn_score`` in place and treats ``index_score`` as read-only before
-        # the GEMM runs, so reusing an exported plan with a mismatched signature
-        # would otherwise fail (or corrupt memory) only after ``attn_score`` was
-        # already mutated. Raise a clean ValueError here — no fail-dirty. The
-        # signature-keyed wrapper cache never hits this, but a directly-
-        # built/exported plan can.
-        #
-        # Validate immutable plan descriptors once (also covers a directly-
-        # built plan whose owner skipped check_support), then verify
-        # each runtime tensor matches the descriptor it was compiled for.
+        # Stage 1: runtime validation against the compiled specialization BEFORE
+        # any kernel launch — kernel 1 overwrites ``attn_score`` in place, so
+        # any mismatch must raise here (no fail-dirty).
         if not self._plan_layout_validated:
             self._validate_plan_shapes_and_layout()
-        self._check_execute_signature(
-            (index_q, self.iq_desc, "index_q"),
-            (weights, self.w_desc, "weights"),
-            (index_k, self.ik_desc, "index_k"),
-            (d_index_q, self.diq_desc, "d_index_q"),
-            (d_weights, self.dw_desc, "d_weights"),
-            (d_index_k, self.dik_desc, "d_index_k"),
-            (attn_score, self.attn_desc, "attn_score"),
-            (index_score, self.idx_score_desc, "index_score"),
-            (topk_indices, self.topk_desc, "topk_indices"),
+        (
+            b,
+            s_q,
+            s_k,
+            index_q,
+            weights,
+            index_k,
+            d_index_q,
+            d_weights,
+            d_index_k,
+            attn_score,
+            index_score,
+            topk_indices,
+        ) = self._validate_runtime_tensors(
+            index_q,
+            weights,
+            index_k,
+            d_index_q,
+            d_weights,
+            d_index_k,
+            attn_score,
+            index_score,
+            topk_indices,
         )
-        # The scratch is carved from ``workspace`` on index_q's device; a
-        # missing or undersized buffer is a WorkspaceCarver error raised before
-        # kernel 1 overwrites ``attn_score``. Deterministic execution also
-        # rejects overlap between its live scratch prefix and every operand
-        # before the backend clears the planes.
-        if workspace is not None and workspace.device != index_q.device:
-            raise ValueError(f"IndexerBackward workspace must be on index_q's device {index_q.device}, got {workspace.device}")
-        grad_loss_tensor = _validate_grad_loss_tensor(grad_loss, index_q.device)
+        device = self.iq_desc.device
+        grad_loss_tensor = _validate_grad_loss_tensor(grad_loss, device)
+        required = self.scratch_workspace_bytes(b, s_k)
+        if workspace is not None:
+            if not torch.is_tensor(workspace):
+                raise TypeError(f"IndexerBackward workspace must be a torch.Tensor; got {type(workspace).__name__}")
+            if workspace.device != device:
+                raise ValueError(f"IndexerBackward workspace must be on index_q's device {device}, got {workspace.device}")
+            _check_stored_values(workspace, "workspace")
         if self.deterministic:
             _validate_deterministic_workspace_disjoint(
                 workspace,
-                self.scratch_workspace_bytes(),
+                required,
                 index_q=index_q,
                 weights=weights,
                 index_k=index_k,
@@ -629,24 +833,47 @@ class IndexerBackward(APIBase):
                 topk_indices=topk_indices,
                 grad_loss=grad_loss_tensor,
             )
-        # ``grad_scale`` is forwarded as a runtime ``Float32`` arg; the
-        # compiled kernel is reused when loss_coeff changes for the same
-        # cached tensor shape.
-        grad_scale = float(loss_coeff) / (int(self.batch) * int(self.seqlen))
-        self._compiled_kernel(
-            index_q,
-            weights,
-            index_k,
-            d_index_q,
-            d_weights,
-            d_index_k,
-            attn_score,
-            index_score,
-            topk_indices,
-            grad_loss_tensor,
-            grad_scale,
+        elif required:
+            _validate_workspace_disjoint(
+                workspace,
+                required,
+                "IndexerBackward",
+                index_q=index_q,
+                weights=weights,
+                index_k=index_k,
+                d_index_q=d_index_q,
+                d_weights=d_weights,
+                d_index_k=d_index_k,
+                attn_score=attn_score,
+                index_score=index_score,
+                topk_indices=topk_indices,
+                grad_loss=grad_loss_tensor,
+            )
+        if self._compiled_kernel is None:
+            raise RuntimeError("IndexerBackward.compile() must be called before execute()")
+        # ``grad_scale`` is forwarded as a runtime ``Float32`` arg using the
+        # runtime row count ``B * S_q``.
+        grad_scale = float(loss_coeff) / (int(b) * int(s_q))
+        with device_context(device):
+            self._compiled_kernel(
+                index_q,
+                weights,
+                index_k,
+                d_index_q,
+                d_weights,
+                d_index_k,
+                attn_score,
+                index_score,
+                topk_indices,
+                grad_loss_tensor,
+                grad_scale,
+                current_stream,
+                workspace=workspace,
+            )
+        record_streams(
+            (index_q, weights, index_k, d_index_q, d_weights, d_index_k, attn_score, index_score, topk_indices, grad_loss_tensor, workspace),
             current_stream,
-            workspace=workspace,
+            device,
         )
 
 
@@ -803,7 +1030,7 @@ class DenseIndexerBackward(APIBase):
         if self._compiled_kernel is not None:
             return
         major, _ = torch.cuda.get_device_capability()
-        kernel_factory = dense_indexer_backward_sm90 if major == 9 else dense_indexer_backward_sm100
+        kernel_factory = _dense_indexer_backward_sm90_factory() if major == 9 else _dense_indexer_backward_sm100_factory()
         self._compiled_kernel = kernel_factory(
             self.batch,
             self.max_seqlen_q,
@@ -897,7 +1124,29 @@ class DenseIndexerBackward(APIBase):
             copy_into_on_stream(d_index_k, d_index_k_f32, current_stream, d_index_k.device)
 
 
-_cache_of_IndexerBackwardObjects: dict = {}
+_cache_of_IndexerBackwardObjects: OrderedDict = OrderedDict()
+
+
+def _sparse_cache_get(key):
+    """Fetch a cached sparse plan, refreshing LRU recency when backed by an OrderedDict."""
+    with _CACHE_LOCK:
+        cache = _cache_of_IndexerBackwardObjects
+        if key not in cache:
+            return None
+        if isinstance(cache, OrderedDict):
+            cache.move_to_end(key)
+        return cache[key]
+
+
+def _sparse_cache_put(key, value) -> None:
+    """Insert a sparse plan as most recent, evicting LRU entries past ``_CACHE_MAXSIZE``."""
+    with _CACHE_LOCK:
+        cache = _cache_of_IndexerBackwardObjects
+        cache[key] = value
+        if isinstance(cache, OrderedDict):
+            cache.move_to_end(key)
+            while len(cache) > _CACHE_MAXSIZE:
+                cache.popitem(last=False)
 
 
 def indexer_backward_wrapper(
@@ -949,14 +1198,15 @@ def indexer_backward_wrapper(
             ``index_q``. The kernel reads its value at runtime, including on
             CUDA Graph replay.
         workspace: keyword-only, optional reusable uint8 buffer of at least
-            ``IndexerBackward.scratch_workspace_bytes()`` bytes on
+            ``IndexerBackward.scratch_workspace_bytes(batch, seqlen_k)`` bytes on
             ``index_q.device`` (the ordinary fp32 dK accumulator behind a
             bf16 ``d_index_k``, or the deterministic CTA planes); an fp32
             ``d_index_k`` needs zero ordinary bytes. When omitted
             the wrapper allocates it per call on the launch stream. Calls
-            sharing one buffer must not overlap on the device. In deterministic
-            mode, the live scratch prefix must not overlap any input or output;
-            ``execute`` rejects such aliases before clearing the planes.
+            sharing one buffer must not overlap on the device. The live
+            scratch prefix must not overlap any input or output; ``execute``
+            rejects such aliases before mutating ``attn_score`` or clearing
+            the planes.
         deterministic: keyword-only opt-in for bitwise-reproducible gradients
             on SM90/SM100/SM103/SM107. Fixed-owner producer CTAs accumulate into
             CTA-private FP32 planes; a fixed CTA-order reduction writes
@@ -984,13 +1234,22 @@ def indexer_backward_wrapper(
     if topk_indices.ndim != 3:
         raise ValueError(f"indexer_backward topk_indices must be 3D (B, S_q, topk), got {topk_indices.ndim}D shape {tuple(topk_indices.shape)}")
 
-    b, s_q, h, d = index_q.shape
-    s_k = index_k.shape[1]
-    topk = topk_indices.shape[-1]
+    b, s_q, h, d = (int(x) for x in index_q.shape)
+    s_k = int(index_k.shape[1])
+    topk = int(topk_indices.shape[-1])
     if deterministic:
         deterministic_dk_producer_ctas(b * s_q, deterministic_dk_planes)
+    elif b <= 0 or s_q <= 0:
+        raise ValueError(f"indexer_backward requires positive (B, S_q), got ({b}, {s_q})")
+    if s_k <= 0:
+        raise ValueError(f"indexer_backward requires positive S_k, got {s_k}")
+    if not index_q.is_cuda:
+        raise ValueError(f"indexer_backward requires CUDA tensors, got index_q on {index_q.device}")
+    sm_scale_float = float(sm_scale)
+    if not (math.isfinite(sm_scale_float) and sm_scale_float > 0.0):
+        raise ValueError(f"IndexerBackward requires a finite sm_scale > 0, got sm_scale={sm_scale}")
 
-    with _torch_stream_context(stream, index_q.device):
+    with device_context(index_q.device), _torch_stream_context(stream, index_q.device):
         if d_index_q is None:
             d_index_q = torch.empty_like(index_q)
         if d_weights is None:
@@ -998,15 +1257,15 @@ def indexer_backward_wrapper(
         if d_index_k is None:
             d_index_k = torch.empty_like(index_k)
 
-    # ``grad_scale = loss_coeff / (B * S_q)`` is a runtime arg (forwarded
-    # into the score-grad kernel as a runtime ``Float32``), so it is not
-    # part of the cache key — same compiled kernel reused across calls
-    # with different loss_coeff for the same tensor shape. Shape
-    # changes still get their own cache entries. The output dtypes are keyed
-    # (``d_index_q``/``d_weights``/``d_index_k``) so ``check_support``'s
-    # output-dtype validation cannot be skipped on a cache hit (no fail-dirty);
-    # The CUDA device is keyed: the plan's descriptors and the device its
-    # kernels were compiled under are that device's.
+    capability = tuple(torch.cuda.get_device_capability(index_q.device))
+    sm_count = None if capability[0] == 9 or deterministic or topk not in (128, 256, 384) else _device_sm_count(index_q.device)
+    use_persistent = _use_persistent_regime(capability, topk, b * s_q, bool(deterministic), sm_count)
+
+    # Key only on compiled specialization (Rule 4): runtime (B, S_q, S_k) are
+    # omitted, keeping only the SM100 non-deterministic short-topk
+    # ``use_persistent`` regime bit. ``grad_scale = loss_coeff / (B * S_q)`` is
+    # a runtime arg. Output dtypes are keyed so ``check_support``'s output-dtype
+    # contract cannot be bypassed on a hit; CUDA device is keyed per Rule 4.
     key = (
         index_q.device,
         index_q.dtype,
@@ -1015,19 +1274,17 @@ def indexer_backward_wrapper(
         d_index_q.dtype,
         d_weights.dtype,
         d_index_k.dtype,
-        b,
-        s_q,
-        s_k,
         h,
         d,
         topk,
-        float(sm_scale),
+        use_persistent,
+        sm_scale_float,
         int(block_I),
         bool(topk_indices_global),
         bool(deterministic),
         deterministic_dk_planes,
     )
-    obj = _cache_of_IndexerBackwardObjects.get(key)
+    obj = _sparse_cache_get(key)
     if obj is None:
         obj = IndexerBackward(
             sample_index_q=index_q,
@@ -1047,14 +1304,14 @@ def indexer_backward_wrapper(
         )
         assert obj.check_support()
         obj.compile()
-        _cache_of_IndexerBackwardObjects[key] = obj
+        _sparse_cache_put(key, obj)
 
     if workspace is None:
-        ws_bytes = obj.scratch_workspace_bytes()
+        ws_bytes = obj.scratch_workspace_bytes(b, s_k)
         if ws_bytes:
             # R1/R2: per-call scratch allocated on the launch stream, so the
             # caching allocator orders its reuse against that stream.
-            with torch.cuda.device(index_q.device), _torch_stream_context(stream):
+            with device_context(index_q.device), _torch_stream_context(stream, index_q.device):
                 workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=index_q.device)
 
     obj.execute(
