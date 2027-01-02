@@ -1384,17 +1384,32 @@ planes (default 96). One CuTe DSL reduction kernel folds the planes in fixed
 CTA order, converting only once to the requested `d_index_k` dtype. The dQ
 and dW stores remain single-writer.
 
-The plan owns no device memory. For non-deterministic execution, an fp32
+The plan owns no device memory, and a compiled `IndexerBackward` plan can be
+reused across runtime `(B, S_q, S_k)` shapes that share its compiled
+specialization (same CUDA device, tensor dtypes, `H`, `D`, `topk`, `sm_scale`,
+`block_I`, `topk_indices_global`, `deterministic`, `deterministic_dk_planes`,
+and—for non-deterministic SM100-family `topk in {128, 256, 384}`—the same
+`B * S_q > sm_count` persistent-grid regime; SM90, `deterministic=True`,
+`topk == 512`, and `topk > 512` reuse across all positive `(B, S_q, S_k)`).
+For non-deterministic execution, an fp32
 `d_index_k` is the accumulator itself (zeroed on the launch stream inside
 `execute`: fused into the score-grad kernel on SM100, a memset on SM90; the
 BF16 scratch is cleared the same way, so callers never pre-zero); a BF16 `d_index_k` accumulates into a `B * S_k * D` fp32 view carved
-from the caller's workspace. `IndexerBackward.scratch_workspace_bytes()` reports
-that ordinary scratch size (0 for fp32 `d_index_k`).
-`execute(..., workspace=)` takes the uint8 buffer on `index_q.device`, and a
-missing or undersized buffer raises `ValueError` before `attn_score` is touched.
-`indexer_backward_wrapper` allocates it per call on the launch stream and accepts
-the same optional `workspace=` keyword for reuse; executions that share one
-buffer must not overlap on the device.
+from the caller's workspace. `IndexerBackward.scratch_workspace_bytes(batch, seqlen_k)` reports
+the required runtime scratch bytes (0 for ordinary fp32 `d_index_k`); omitting
+both arguments (`scratch_workspace_bytes()`) sizes the workspace for the
+construction-time sample shape only—pass runtime `(batch, seqlen_k)` whenever
+reusing a compiled plan for another shape in the same specialization.
+`execute(..., workspace=)` takes a 16-byte-aligned contiguous uint8 buffer on
+`index_q.device` whose live `scratch_workspace_bytes(batch, seqlen_k)` prefix is
+disjoint from every input and output, and rejects missing, undersized, aliased,
+non-contiguous, misaligned, lazy-negative (`is_neg()`), or zero-storage tensors
+with `ValueError` before `attn_score` is touched.
+`indexer_backward_wrapper` reuses compiled plans across shapes in the same
+specialization via a bounded thread-safe LRU cache (256 entries), allocates
+omitted outputs and runtime-sized workspace per call on the launch stream, and
+accepts the same optional `workspace=` keyword for reuse; executions that share
+one buffer must not overlap on the device.
 
 `deterministic=True` is request-or-fail and supports `H in {32, 64}` on
 SM90/SM100/SM103/SM107. All supported devices require `D == 128`,

@@ -3655,9 +3655,12 @@ class ScoreGradSm100:
 
 def _compile_score_grad(topk: int, zero_dk_f32: bool):
     """Compile (or reuse) kernel 1 for one top-k width, from fake operands only (R11)."""
-    gpu_arch = gpu_arch_flag()
-    # The compiled object targets this arch (--gpu-arch); a process driving two parts must not share it.
-    compile_key = (gpu_arch, topk, zero_dk_f32)
+    import torch  # lazy: see _score_grad_inplace_cute
+
+    device_index = torch.cuda.current_device()
+    gpu_arch = gpu_arch_flag(device_index)
+    # Compiled CuTe launchables belong to their CUDA context and arch (Rule 4).
+    compile_key = (device_index, gpu_arch, topk, zero_dk_f32)
     if compile_key not in _score_grad_cute_cache:
         from cudnn.deepseek_sparse_attention.utils.tensor_conversion import fake_cute_tensor
 
@@ -3691,6 +3694,7 @@ def _score_grad_inplace_cute(
     current_stream=None,
 ):
     # torch-dependent helpers are imported lazily so the JAX bindings can import the kernel classes without torch.
+    import torch
     from cudnn.deepseek_sparse_attention.utils.runtime import resolve_stream as _resolve_stream
 
     # Kernel reads ``mGradLoss[0]`` so it must be at least 1-D. ``to_cute_tensor``
@@ -3702,17 +3706,18 @@ def _score_grad_inplace_cute(
 
     _, _, topk = AttnScore.shape
     zero_dk_f32 = dIndexK_f32 is not None
-    compiled = _compile_score_grad(topk, zero_dk_f32)
-    s = _resolve_stream(current_stream)
+    s = _resolve_stream(current_stream, device=AttnScore.device)
     dk_arg = dIndexK_f32 if zero_dk_f32 else GradLoss
-    compiled(
-        AttnScore,
-        IndexScore,
-        GradLoss,
-        dk_arg,
-        cutlass.Float32(float(grad_scale)),
-        s,
-    )
+    with torch.cuda.device(AttnScore.device):
+        compiled = _compile_score_grad(topk, zero_dk_f32)
+        compiled(
+            AttnScore,
+            IndexScore,
+            GradLoss,
+            dk_arg,
+            cutlass.Float32(float(grad_scale)),
+            s,
+        )
 
 
 def _score_grad_inplace(
@@ -3848,9 +3853,11 @@ def _build_cute_dsl_kernel(
         for enable_score_pdl in (False, True)
         for dk_column_permuted in ((False, True) if use_permuted_scratch else (False,))
     }
-    gpu_arch = gpu_arch_flag()
-    # The compiled object targets this arch (--gpu-arch); a process driving two parts must not share it.
+    device_index = torch.cuda.current_device()
+    gpu_arch = gpu_arch_flag(device_index)
+    # Compiled CuTe launchables belong to their CUDA context and arch (Rule 4).
     compile_key_base = (
+        device_index,
         gpu_arch,
         heads,
         dim,
@@ -3901,7 +3908,7 @@ def _build_cute_dsl_kernel(
         dk_column_permuted: bool,
         current_stream=None,
     ):
-        s = _resolve_stream(current_stream)
+        s = _resolve_stream(current_stream, device=IndexQ.device)
         if dk_column_permuted and not use_permuted_scratch:
             raise ValueError("dk_column_permuted requires deterministic=False")
         compile_key = (*compile_key_base, enable_score_pdl, dk_column_permuted)
@@ -3988,14 +3995,15 @@ def _build_cute_dsl_kernel(
         score_grad = _score_grad_inplace
 
         if deterministic:
-            planes_bytes = deterministic_dk_planes_bytes(batch, seqlen_k, dim, deterministic_dk_planes)
+            runtime_batch, runtime_seqlen_k = int(IndexK.shape[0]), int(IndexK.shape[1])
+            planes_bytes = deterministic_dk_planes_bytes(runtime_batch, runtime_seqlen_k, dim, deterministic_dk_planes)
             carver = WorkspaceCarver(
                 workspace,
-                deterministic_dk_workspace_bytes(batch, seqlen_k, dim, deterministic_dk_planes),
+                deterministic_dk_workspace_bytes(runtime_batch, runtime_seqlen_k, dim, deterministic_dk_planes),
                 "IndexerBackward deterministic (sm100)",
             )
-            dIndexK_planes = carver.take(planes_bytes // 4, torch.float32).view(deterministic_dk_planes, batch * seqlen_k, dim)
-            memset_zero_async(dIndexK_planes.data_ptr(), planes_bytes, _resolve_stream(current_stream))
+            dIndexK_planes = carver.take(planes_bytes // 4, torch.float32).view(deterministic_dk_planes, runtime_batch * runtime_seqlen_k, dim)
+            memset_zero_async(dIndexK_planes.data_ptr(), planes_bytes, _resolve_stream(current_stream, device=IndexQ.device))
             score_grad(
                 AttnScore,
                 IndexScore,
@@ -4070,7 +4078,7 @@ def _build_cute_dsl_kernel(
                 current_stream=current_stream,
                 dk_column_permuted=True,
             )
-            with _torch_stream_context(current_stream):
+            with _torch_stream_context(current_stream, dIndexK.device):
                 dk_column_permuted_view(dIndexK).copy_(dIndexK_f32.view(*dIndexK.shape[:-1], 8, 4, 2, 2))
 
     def _precompile(d_index_k_dtype: torch.dtype):

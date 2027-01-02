@@ -1,13 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from collections import OrderedDict
+import inspect
 import math
+import os
+import subprocess
+import sys
+import threading
 
 import pytest
 import torch
 import torch.nn.functional as F
-
-import inspect
 
 from test_utils import assert_bitwise_runs, torch_fork_set_rng
 
@@ -1786,3 +1790,452 @@ def test_DSA_indexer_backward_gemm_matches_reference(
         assert torch.isfinite(actual_flat).all(), f"{name} contains NaN/Inf"
         assert cosine >= 0.99, f"{name} cosine={cosine:.6f}"
         assert rms_relative <= 0.02, f"{name} RMS-relative error={rms_relative:.6f}"
+
+
+# ===========================================================================
+# Dynamic-shape plan reuse, bounded thread-safe LRU cache, Rule 1/3/4/5/7/8
+# contracts for sparse IndexerBackward.
+# ===========================================================================
+
+
+def _compile_sparse_plan(DSA, inputs, dk_dtype=torch.bfloat16, *, sm_scale=1.0, deterministic=False, planes=96, skip_check=False):
+    iq, w, ik, attn, idx, tk = inputs
+    outs = (torch.empty_like(iq), torch.empty_like(w), torch.empty_like(ik, dtype=dk_dtype))
+    plan = DSA.IndexerBackward(iq, w, ik, *outs, attn, idx, tk, sm_scale=sm_scale, block_I=128, deterministic=deterministic, deterministic_dk_planes=planes)
+    if not skip_check:
+        assert plan.check_support()
+    plan.compile()
+    return plan, outs
+
+
+def _run_exact_indexer_backward(DSA, inputs, grad_loss, *, sm_scale, loss_coeff, dk_dtype, deterministic):
+    iq, w, ik, attn, idx, tk = inputs
+    attn_copy = attn.clone()
+    plan, (dq, dw, dk) = _compile_sparse_plan(DSA, (iq, w, ik, attn_copy, idx, tk), dk_dtype, sm_scale=sm_scale, deterministic=deterministic)
+    ws = _workspace_for(plan, device=iq.device)
+    if ws is not None:
+        ws.fill_(0xA5)
+    plan.execute(iq, w, ik, dq, dw, dk, attn_copy, idx, tk, grad_loss, loss_coeff=loss_coeff, workspace=ws)
+    torch.cuda.synchronize(iq.device)
+    return dq, dw, dk, attn_copy
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_DSA_indexer_backward_old_dsl_fails_before_kernel_import():
+    """Rule 7: importing api.py, building a plan, querying scratch_workspace_bytes,
+    and declining an old CuTe DSL in check_support() must never import kernel modules."""
+    import cudnn
+
+    pkg_root = os.path.dirname(os.path.dirname(os.path.realpath(cudnn.__file__)))
+    child_code = """
+from dataclasses import replace
+import re, sys, torch
+import cudnn.frost.buffers as buffers
+from cudnn.deepseek_sparse_attention.indexer_backward import api
+
+FORBIDDEN = tuple(f"cudnn.deepseek_sparse_attention.indexer_backward.{m}" for m in (
+    "indexer_backward_sm100", "indexer_backward_sm90", "dense_indexer_backward_sm100", "dense_indexer_backward_sm90"
+))
+assert not any(m in sys.modules for m in FORBIDDEN)
+
+class _BlockKernelImports:
+    def find_spec(self, fullname, path, target=None):
+        if fullname in FORBIDDEN:
+            raise AssertionError(f"Rule 7 violation: imported {fullname} before DSL version gate")
+        return None
+
+sys.meta_path.insert(0, _BlockKernelImports())
+iq = torch.empty((2, 8, 64, 128), dtype=torch.bfloat16, device="meta")
+w = torch.empty((2, 8, 64), dtype=torch.bfloat16, device="meta")
+ik = torch.empty((2, 256, 128), dtype=torch.bfloat16, device="meta")
+sc = torch.empty((2, 8, 128), dtype=torch.float32, device="meta")
+tk = torch.empty((2, 8, 128), dtype=torch.int32, device="meta")
+plan = api.IndexerBackward(iq, w, ik, torch.empty_like(iq), torch.empty_like(w), torch.empty_like(ik), sc, sc, tk)
+assert 0 < plan.scratch_workspace_bytes() < plan.scratch_workspace_bytes(4, 512)
+for attr in ("iq_desc", "w_desc", "ik_desc", "diq_desc", "dw_desc", "dik_desc", "attn_desc", "idx_score_desc", "topk_desc"):
+    setattr(plan, attr, replace(getattr(plan, attr), device=torch.device("cuda:0")))
+torch.cuda.get_device_capability = lambda device=None: (10, 0)
+buffers.cutedsl_state = lambda: (True, ("nvidia-cutlass-dsl", "4.6.2"))
+try:
+    plan.check_support()
+except RuntimeError as exc:
+    assert re.search(r"IndexerBackward requires nvidia-cutlass-dsl >= [\\d.]+; found 4\\.6\\.2", str(exc)), str(exc)
+else:
+    raise AssertionError("check_support() did not decline old CuTe DSL")
+"""
+    env = {**os.environ, "PYTHONPATH": f"{pkg_root}{os.pathsep}{os.environ['PYTHONPATH']}" if os.environ.get("PYTHONPATH") else pkg_root}
+    proc = subprocess.run([sys.executable, "-c", child_code], env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, f"subprocess failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_DSA_indexer_backward_scratch_workspace_bytes_contract():
+    """scratch_workspace_bytes sizes construction sample or runtime (batch, seqlen_k) and rejects invalid values."""
+    DSA = _import_dsa()
+    b, s_q, s_k, h, d, topk = 2, 16, 256, 64, 128, 128
+    iq = torch.empty((b, s_q, h, d), dtype=torch.bfloat16, device="meta")
+    w = torch.empty((b, s_q, h), dtype=torch.bfloat16, device="meta")
+    ik = torch.empty((b, s_k, d), dtype=torch.bfloat16, device="meta")
+    sc = torch.empty((b, s_q, topk), dtype=torch.float32, device="meta")
+    tk = torch.empty((b, s_q, topk), dtype=torch.int32, device="meta")
+
+    def make_plan(dk_dtype, *, deterministic=False, planes=96):
+        dik = torch.empty_like(ik, dtype=dk_dtype)
+        return DSA.IndexerBackward(
+            iq, w, ik, torch.empty_like(iq), torch.empty_like(w), dik, sc, sc, tk, deterministic=deterministic, deterministic_dk_planes=planes
+        )
+
+    plan_bf16, plan_fp32 = make_plan(torch.bfloat16), make_plan(torch.float32)
+    assert plan_bf16.scratch_workspace_bytes() == ws_align(b * s_k * d * 4)
+    assert plan_bf16.scratch_workspace_bytes(3, 512) == ws_align(3 * 512 * d * 4)
+    assert plan_bf16.scratch_workspace_bytes(batch=3) == ws_align(3 * s_k * d * 4)
+    assert plan_bf16.scratch_workspace_bytes(seqlen_k=512) == ws_align(b * 512 * d * 4)
+    assert (plan_fp32.scratch_workspace_bytes(), plan_fp32.scratch_workspace_bytes(4, 1024), plan_fp32.scratch_workspace_bytes(batch=4)) == (0, 0, 0)
+
+    for dk_dtype in (torch.bfloat16, torch.float32):
+        for planes in (96, 128, 148):
+            p = make_plan(dk_dtype, deterministic=True, planes=planes)
+            assert p.scratch_workspace_bytes() == ws_align(planes * b * s_k * d * 4)
+            assert p.scratch_workspace_bytes(1, 384) == ws_align(planes * 384 * d * 4)
+            assert p.scratch_workspace_bytes(batch=3) == ws_align(planes * 3 * s_k * d * 4)
+            assert p.scratch_workspace_bytes(seqlen_k=1024) == ws_align(planes * b * 1024 * d * 4)
+
+    for p in (plan_bf16, plan_fp32, make_plan(torch.float32, deterministic=True)):
+        for field in ("batch", "seqlen_k"):
+            for bad in (0, -1, True, False, 1.5):
+                with pytest.raises(ValueError):
+                    p.scratch_workspace_bytes(**{field: bad})
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_DSA_indexer_backward_cache_lru_plain_dict_and_thread_safety(monkeypatch):
+    """Wrapper cache is a bounded thread-safe LRU (256) with plain-dict monkeypatch compatibility."""
+    try:
+        from cudnn.deepseek_sparse_attention.indexer_backward import api
+    except ImportError:
+        pytest.skip("Environment not supported: cudnn[cutedsl] not installed")
+
+    assert api._CACHE_MAXSIZE == 256 and isinstance(api._cache_of_IndexerBackwardObjects, OrderedDict)
+    cache = OrderedDict()
+    monkeypatch.setattr(api, "_cache_of_IndexerBackwardObjects", cache)
+    for idx in range(260):
+        api._sparse_cache_put(idx, f"plan-{idx}")
+    assert len(cache) == 256 and list(cache.keys())[:2] == [4, 5] and api._sparse_cache_get(0) is None
+    assert api._sparse_cache_get(4) == "plan-4"
+    api._sparse_cache_put(260, "plan-260")
+    assert len(cache) == 256 and 4 in cache and 5 not in cache and list(cache.keys())[-2:] == [4, 260]
+
+    monkeypatch.setattr(api, "_cache_of_IndexerBackwardObjects", {})
+    api._sparse_cache_put("k1", "v1")
+    assert api._sparse_cache_get("k1") == "v1" and api._sparse_cache_get("missing") is None
+
+    monkeypatch.setattr(api, "_CACHE_MAXSIZE", 32)
+    monkeypatch.setattr(api, "_cache_of_IndexerBackwardObjects", OrderedDict())
+    errors = []
+
+    def worker(tid: int):
+        try:
+            for step in range(300):
+                api._sparse_cache_put((tid, step % 48), step)
+                api._sparse_cache_get((tid, (step - 1) % 48))
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(tid,)) for tid in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors and len(api._cache_of_IndexerBackwardObjects) <= 32
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("deterministic", [False, True], ids=["fast", "det"])
+@pytest.mark.parametrize("dk_dtype", [torch.bfloat16, torch.float32], ids=["bf16_dk", "fp32_dk"])
+@torch_fork_set_rng(seed=2026)
+def test_DSA_indexer_backward_dynamic_shapes_reuse_one_plan(monkeypatch, deterministic, dk_dtype):
+    """Wrapper cache and direct IndexerBackward plans reuse one compiled specialization across
+    distinct (B, S_q, S_k) shapes with zero recompile, zero allocations, and zero D2H sync."""
+    _require_indexer_backward_gpu()
+    DSA = _import_dsa()
+    import cutlass.cute as cute
+    from cudnn.deepseek_sparse_attention.indexer_backward import api
+
+    monkeypatch.setattr(api, "_cache_of_IndexerBackwardObjects", OrderedDict())
+    topk, sm_scale = 512, 128**-0.5
+    grad_loss = torch.ones((), dtype=torch.float32, device="cuda")
+
+    def forbidden_compile(*args, **kwargs):
+        raise AssertionError("IndexerBackward recompiled for a shape in the same specialization")
+
+    def verify(inputs, dq, dw, dk, attn_out, lc, mult):
+        iq, w, ik, attn_src, idx, tk = inputs
+        check_ref_indexer_backward(iq, w, ik, attn_src, idx, tk, dq, dw, dk, sm_scale=sm_scale, grad_scale=mult, **_REF_TOL)
+        if deterministic:
+            ref = _run_exact_indexer_backward(DSA, inputs, grad_loss, sm_scale=sm_scale, loss_coeff=lc, dk_dtype=dk_dtype, deterministic=True)
+            for got, exp in zip((dq, dw, dk, attn_out), ref):
+                assert torch.equal(got, exp)
+
+    for i, (b, s_q, s_k, mult) in enumerate([(1, 1, 256, 1.0), (1, 17, 512, 2.0), (2, 64, 384, 0.5), (3, 33, 640, 1.5)]):
+        iq, w, ik, attn, idx, tk = _allocate(dict(b=b, s_q=s_q, s_kv=s_k, head_dim=128, qhead_per_kv_head=64, topk=topk), sm_scale=sm_scale)
+        attn_ref, idx_ref = attn.clone(), idx.clone()
+        lc = float(b * s_q) * mult
+        dk = torch.empty_like(ik, dtype=dk_dtype)
+        res = DSA.indexer_backward_wrapper(
+            iq, w, ik, attn, idx, tk, grad_loss, sm_scale=sm_scale, loss_coeff=lc, block_I=128, d_index_k=dk, deterministic=deterministic
+        )
+        torch.cuda.synchronize()
+        assert len(api._cache_of_IndexerBackwardObjects) == 1 and torch.equal(idx, idx_ref)
+        verify((iq, w, ik, attn_ref, idx_ref, tk), res["d_index_q"], res["d_weights"], res["d_index_k"], attn, lc, mult)
+        if i == 0:
+            monkeypatch.setattr(cute, "compile", forbidden_compile)
+
+    sample = _allocate(dict(b=1, s_q=1, s_kv=256, head_dim=128, qhead_per_kv_head=64, topk=topk), sm_scale=sm_scale)
+    plan, _ = _compile_sparse_plan(DSA, sample, dk_dtype, sm_scale=sm_scale, deterministic=deterministic)
+    direct_specs = [(1, 1, 256, 1.0, True), (2, 33, 384, 2.0, False), (1, 97, 512, 0.5, False)]
+    max_ws = max(plan.scratch_workspace_bytes(b, s_k) for b, _, s_k, _, _ in direct_specs)
+    workspace = torch.empty(max_ws, dtype=torch.uint8, device="cuda") if max_ws else None
+
+    bundles = []
+    for b, s_q, s_k, mult, non_canonical_unit in direct_specs:
+        iq, w, ik, attn_src, idx, tk = _allocate(dict(b=b, s_q=s_q, s_kv=s_k, head_dim=128, qhead_per_kv_head=64, topk=topk), sm_scale=sm_scale)
+        if non_canonical_unit:
+            iq, w = torch.as_strided(iq, iq.shape, (1, 1, 128, 1)), torch.as_strided(w, w.shape, (1, 1, 1))
+            assert iq.is_contiguous() and w.is_contiguous()
+        outs = (torch.empty_like(iq), torch.empty_like(w), torch.empty_like(ik, dtype=dk_dtype))
+        bundles.append((iq, w, ik, *outs, attn_src.clone(), attn_src, idx, tk, float(b * s_q) * mult, mult))
+
+    iq0, w0, ik0, dq0, dw0, dk0, _, attn0_src, idx0, tk0, lc0, _ = bundles[0]
+    plan.execute(iq0, w0, ik0, dq0, dw0, dk0, attn0_src.clone(), idx0, tk0, grad_loss, loss_coeff=lc0, workspace=workspace)
+    torch.cuda.synchronize()
+
+    alloc_before = torch.cuda.memory_stats()["allocation.all.allocated"]
+    prev_sync = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        for iq, w, ik, dq, dw, dk, attn_buf, _, idx, tk, lc, _ in bundles:
+            plan.execute(iq, w, ik, dq, dw, dk, attn_buf, idx, tk, grad_loss, loss_coeff=lc, workspace=workspace)
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_sync)
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == alloc_before
+    torch.cuda.synchronize()
+
+    for iq, w, ik, dq, dw, dk, attn_buf, attn_src, idx, tk, lc, mult in bundles:
+        verify((iq, w, ik, attn_src, idx, tk), dq, dw, dk, attn_buf, lc, mult)
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=2027)
+def test_DSA_indexer_backward_sm100_persistent_regime_separation(monkeypatch):
+    """SM100 non-deterministic short-topk separates B*S_q <= sm_count and > sm_count specializations."""
+    _require_sm100()
+    DSA = _import_dsa()
+    from cudnn.deepseek_sparse_attention.indexer_backward import api
+
+    monkeypatch.setattr(api, "_cache_of_IndexerBackwardObjects", OrderedDict())
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    grad_loss = torch.ones((), dtype=torch.float32, device="cuda")
+
+    def make_inputs(b: int, s_q: int):
+        return _allocate(dict(b=b, s_q=s_q, s_kv=512, head_dim=128, qhead_per_kv_head=64, topk=256), sm_scale=1.0)
+
+    for expected_entries, shapes in ((1, ((1, 16), (1, sm_count))), (2, ((1, sm_count + 1), (2, sm_count)))):
+        for b, s_q in shapes:
+            iq, w, ik, attn, idx, tk = make_inputs(b, s_q)
+            attn_ref, idx_ref = attn.clone(), idx.clone()
+            out = DSA.indexer_backward_wrapper(iq, w, ik, attn, idx, tk, grad_loss, loss_coeff=float(b * s_q), block_I=128)
+            torch.cuda.synchronize()
+            assert len(api._cache_of_IndexerBackwardObjects) == expected_entries
+            check_ref_indexer_backward(
+                iq, w, ik, attn_ref, idx_ref, tk, out["d_index_q"], out["d_weights"], out["d_index_k"], sm_scale=1.0, grad_scale=1.0, **_REF_TOL
+            )
+
+    short_in, long_in = make_inputs(1, 16), make_inputs(1, sm_count + 1)
+    short_plan, _ = _compile_sparse_plan(DSA, short_in, torch.float32)
+    short_direct, _ = _compile_sparse_plan(DSA, short_in, torch.float32, skip_check=True)
+    long_plan, _ = _compile_sparse_plan(DSA, long_in, torch.float32)
+
+    def exec_on(plan, inputs, lc):
+        iq, w, ik, attn, idx, tk = inputs
+        return lambda: plan.execute(
+            iq, w, ik, torch.empty_like(iq), torch.empty_like(w), torch.empty_like(ik, dtype=torch.float32), attn, idx, tk, grad_loss, loss_coeff=lc
+        )
+
+    for label, p in (("short_on_long", short_plan), ("direct_compile_short_on_long", short_direct)):
+        _assert_rejected_before_mutation(label, exec_on(p, long_in, float(sm_count + 1)), long_in[3], long_in[4], match="persistent")
+    _assert_rejected_before_mutation("long_on_short", exec_on(long_plan, short_in, 16.0), short_in[3], short_in[4], match="persistent")
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=2028)
+def test_DSA_indexer_backward_wrapper_lru_eviction(monkeypatch):
+    """Wrapper cache evicts least-recently-used specializations past _CACHE_MAXSIZE."""
+    _require_indexer_backward_gpu()
+    DSA = _import_dsa()
+    from cudnn.deepseek_sparse_attention.indexer_backward import api
+
+    monkeypatch.setattr(api, "_CACHE_MAXSIZE", 2)
+    monkeypatch.setattr(api, "_cache_of_IndexerBackwardObjects", OrderedDict())
+    iq, w, ik, attn_src, idx, tk = _allocate(dict(b=1, s_q=8, s_kv=128, head_dim=128, qhead_per_kv_head=64, topk=128), sm_scale=1.0)
+    grad_loss = torch.ones((), dtype=torch.float32, device="cuda")
+
+    for s in (1.0, 0.5, 0.25):
+        DSA.indexer_backward_wrapper(iq, w, ik, attn_src.clone(), idx, tk, grad_loss, sm_scale=s, loss_coeff=8.0, block_I=128)
+    cache = api._cache_of_IndexerBackwardObjects
+    assert len(cache) == 2 and all(any(v in k for k in cache) for v in (0.5, 0.25)) and not any(1.0 in k for k in cache)
+
+    for s in (0.5, 0.125):
+        DSA.indexer_backward_wrapper(iq, w, ik, attn_src.clone(), idx, tk, grad_loss, sm_scale=s, loss_coeff=8.0, block_I=128)
+    assert len(cache) == 2 and all(any(v in k for k in cache) for v in (0.5, 0.125)) and not any(0.25 in k for k in cache)
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=2029)
+def test_DSA_indexer_backward_execute_rejects_rule1_and_runtime_errors_before_mutation():
+    """execute() rejects Rule 1 negative/zero views, misalignment, undersized or aliased workspace, and cross-device buffers cleanly."""
+    _require_indexer_backward_gpu()
+    DSA = _import_dsa()
+    inputs = _allocate(dict(b=1, s_q=8, s_kv=256, head_dim=128, qhead_per_kv_head=64, topk=128), sm_scale=1.0)
+    iq, w, ik, attn, idx, tk = inputs
+    plan, (dq, dw, dk) = _compile_sparse_plan(DSA, inputs)
+    ws = _workspace_for(plan)
+    grad_loss = torch.ones((), dtype=torch.float32, device="cuda")
+
+    names = ("index_q", "weights", "index_k", "d_index_q", "d_weights", "d_index_k", "attn_score", "index_score", "topk_indices", "grad_loss")
+
+    def call(**ov):
+        kw = {**dict(zip(names, (iq, w, ik, dq, dw, dk, attn, idx, tk, grad_loss))), "loss_coeff": 8.0, "workspace": ws, **ov}
+        return lambda: plan.execute(**kw)
+
+    if hasattr(torch, "_neg_view"):
+        _assert_rejected_before_mutation("neg_iq", call(index_q=torch._neg_view(iq)), attn, idx, match="is_neg")
+        _assert_rejected_before_mutation("neg_gl", call(grad_loss=torch._neg_view(grad_loss)), attn, idx, match="is_neg")
+        _assert_rejected_before_mutation(
+            "neg_ws", call(workspace=torch._neg_view(torch.empty(ws.numel(), dtype=torch.int8, device=iq.device))), attn, idx, match="is_neg"
+        )
+    if hasattr(torch, "_efficientzerotensor"):
+        _assert_rejected_before_mutation(
+            "zt_iq", call(index_q=torch._efficientzerotensor(iq.shape, dtype=iq.dtype, device=iq.device)), attn, idx, match="zero tensor"
+        )
+        _assert_rejected_before_mutation(
+            "zt_ws", call(workspace=torch._efficientzerotensor((ws.numel(),), dtype=torch.uint8, device=iq.device)), attn, idx, match="zero tensor"
+        )
+
+    misaligned_iq = torch.empty(iq.numel() + 1, dtype=iq.dtype, device=iq.device)[1:].view_as(iq)
+    _assert_rejected_before_mutation("misaligned_iq", call(index_q=misaligned_iq), attn, idx, match="16-byte aligned")
+
+    b_iq, b_w, b_ik, b_attn, b_idx, b_tk = _allocate(dict(b=1, s_q=8, s_kv=512, head_dim=128, qhead_per_kv_head=64, topk=128), sm_scale=1.0)
+    _assert_rejected_before_mutation(
+        "undersized_runtime_ws",
+        lambda: plan.execute(
+            b_iq, b_w, b_ik, torch.empty_like(b_iq), torch.empty_like(b_w), torch.empty_like(b_ik), b_attn, b_idx, b_tk, grad_loss, loss_coeff=8.0, workspace=ws
+        ),
+        b_attn,
+        b_idx,
+        match=r"requires a \d+-byte workspace",
+    )
+    aliased_dk = ws[: dk.numel() * dk.element_size()].view(dk.dtype).view_as(dk)
+    _assert_rejected_before_mutation("nondet_ws_alias_dk", call(d_index_k=aliased_dk), attn, idx, match="overlap")
+    _assert_rejected_before_mutation("cpu_weights", call(weights=w.cpu()), attn, idx, match="device|cuda")
+    _assert_rejected_before_mutation("cpu_workspace", call(workspace=ws.cpu()), attn, idx, match="device|cuda")
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=2030)
+def test_DSA_indexer_backward_side_stream_execution():
+    """Rule 5: direct reused plan execute() and indexer_backward_wrapper run on a non-default CUDA stream without host sync."""
+    _require_indexer_backward_gpu()
+    DSA = _import_dsa()
+    from cuda.bindings import driver as cuda
+
+    sample = _allocate(dict(b=1, s_q=8, s_kv=256, head_dim=128, qhead_per_kv_head=64, topk=512), sm_scale=1.0)
+    plan, _ = _compile_sparse_plan(DSA, sample)
+    iq, w, ik, attn, idx, tk = _allocate(dict(b=2, s_q=24, s_kv=384, head_dim=128, qhead_per_kv_head=64, topk=512), sm_scale=1.0)
+    attn_ref, idx_ref = attn.clone(), idx.clone()
+    dq, dw, dk = torch.empty_like(iq), torch.empty_like(w), torch.empty_like(ik)
+    ws = torch.empty(plan.scratch_workspace_bytes(2, 384), dtype=torch.uint8, device="cuda")
+    grad_loss = torch.ones((), dtype=torch.float32, device="cuda")
+
+    side = torch.cuda.Stream()
+    side_handle = cuda.CUstream(side.cuda_stream)
+    side.wait_stream(torch.cuda.current_stream())
+    prev_sync = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        plan.execute(iq, w, ik, dq, dw, dk, attn, idx, tk, grad_loss, loss_coeff=48.0, current_stream=side_handle, workspace=ws)
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_sync)
+    side.synchronize()
+    check_ref_indexer_backward(iq, w, ik, attn_ref, idx_ref, tk, dq, dw, dk, sm_scale=1.0, grad_scale=1.0, **_REF_TOL)
+
+    attn2 = attn_ref.clone()
+    side.wait_stream(torch.cuda.current_stream())
+    out = DSA.indexer_backward_wrapper(iq, w, ik, attn2, idx_ref, tk, grad_loss, sm_scale=1.0, loss_coeff=48.0, block_I=128, stream=side_handle)
+    side.synchronize()
+    check_ref_indexer_backward(iq, w, ik, attn_ref, idx_ref, tk, out["d_index_q"], out["d_weights"], out["d_index_k"], sm_scale=1.0, grad_scale=1.0, **_REF_TOL)
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=2031)
+def test_DSA_indexer_backward_multi_gpu_device_separation(monkeypatch):
+    """Rule 4 & 5: caches isolate CUDA devices, restore current device, and reject cross-GPU buffers cleanly."""
+    _require_indexer_backward_gpu()
+    if torch.cuda.device_count() < 2:
+        pytest.skip("Multi-GPU separation test requires at least 2 CUDA GPUs")
+    DSA = _import_dsa()
+    from cudnn.deepseek_sparse_attention.indexer_backward import api
+
+    monkeypatch.setattr(api, "_cache_of_IndexerBackwardObjects", OrderedDict())
+    dev0, dev1 = torch.device("cuda:0"), torch.device("cuda:1")
+    cfg = dict(b=1, s_q=16, s_kv=256, head_dim=128, qhead_per_kv_head=64, topk=128)
+    torch.cuda.set_device(dev0)
+    with torch.cuda.device(dev0):
+        in0 = _allocate(cfg, sm_scale=1.0)
+    with torch.cuda.device(dev1):
+        in1 = _allocate(cfg, sm_scale=1.0)
+    iq0, w0, ik0, attn0, idx0, tk0 = in0
+    iq1, w1, ik1, attn1, idx1, tk1 = in1
+    attn0_ref, idx0_ref, attn1_ref, idx1_ref = attn0.clone(), idx0.clone(), attn1.clone(), idx1.clone()
+    gl0, gl1 = torch.ones((), dtype=torch.float32, device=dev0), torch.ones((), dtype=torch.float32, device=dev1)
+
+    out0 = DSA.indexer_backward_wrapper(iq0, w0, ik0, attn0, idx0, tk0, gl0, loss_coeff=16.0, block_I=128)
+    assert torch.cuda.current_device() == 0 and len(api._cache_of_IndexerBackwardObjects) == 1
+    out1 = DSA.indexer_backward_wrapper(iq1, w1, ik1, attn1, idx1, tk1, gl1, loss_coeff=16.0, block_I=128)
+    assert torch.cuda.current_device() == 0 and len(api._cache_of_IndexerBackwardObjects) == 2
+    torch.cuda.synchronize(dev0)
+    torch.cuda.synchronize(dev1)
+    check_ref_indexer_backward(
+        iq0, w0, ik0, attn0_ref, idx0_ref, tk0, out0["d_index_q"], out0["d_weights"], out0["d_index_k"], sm_scale=1.0, grad_scale=1.0, **_REF_TOL
+    )
+    check_ref_indexer_backward(
+        iq1, w1, ik1, attn1_ref, idx1_ref, tk1, out1["d_index_q"], out1["d_weights"], out1["d_index_k"], sm_scale=1.0, grad_scale=1.0, **_REF_TOL
+    )
+
+    attn1_direct = attn1_ref.clone()
+    plan1, (dq1, dw1, dk1) = _compile_sparse_plan(DSA, (iq1, w1, ik1, attn1_direct, idx1_ref, tk1))
+    assert torch.cuda.current_device() == 0
+    ws1 = _workspace_for(plan1, device=dev1)
+    plan1.execute(iq1, w1, ik1, dq1, dw1, dk1, attn1_direct, idx1_ref, tk1, gl1, loss_coeff=16.0, workspace=ws1)
+    assert torch.cuda.current_device() == 0
+    torch.cuda.synchronize(dev1)
+    check_ref_indexer_backward(iq1, w1, ik1, attn1_ref, idx1_ref, tk1, dq1, dw1, dk1, sm_scale=1.0, grad_scale=1.0, **_REF_TOL)
+
+    plan0, (dq0, dw0, dk0) = _compile_sparse_plan(DSA, (iq0, w0, ik0, attn0_ref.clone(), idx0_ref, tk0))
+    ws0, attn0_chk = _workspace_for(plan0, device=dev0), attn0_ref.clone()
+    _assert_rejected_before_mutation(
+        "cross_gpu_weights",
+        lambda: plan0.execute(iq0, w1, ik0, dq0, dw0, dk0, attn0_chk, idx0_ref, tk0, gl0, loss_coeff=16.0, workspace=ws0),
+        attn0_chk,
+        idx0_ref,
+        match="device|cuda",
+    )
+    _assert_rejected_before_mutation(
+        "cross_gpu_workspace",
+        lambda: plan0.execute(iq0, w0, ik0, dq0, dw0, dk0, attn0_chk, idx0_ref, tk0, gl0, loss_coeff=16.0, workspace=ws1),
+        attn0_chk,
+        idx0_ref,
+        match="device|cuda",
+    )
