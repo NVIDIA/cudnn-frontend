@@ -90,6 +90,11 @@ if TYPE_CHECKING:
     from ._backend import MoeEpBackend
 
 
+_FORWARD_OUTPUTS = ("output", *MoeEpTrainingSavedState._fields)
+_BACKWARD_OPERANDS = ("fc1_b", "fc1_sfb", "fc2_a", "fc2_sfa", "fc2_b", "fc2_sfb")
+_BACKWARD_OUTPUTS = ("grad_activation", "dprob", *_BACKWARD_OPERANDS)
+
+
 @dataclass(frozen=True)
 class _MoeEpExecutionState:
     resolved_config: ResolvedMoeEpConfig
@@ -1035,50 +1040,14 @@ class MoeEp:
                             device,
                             symmetric_buffers,
                         )
-                        forward_names = (
-                            "output",
-                            "fc1_preact",
-                            "fc1_a",
-                            "fc1_sfa",
-                            "valid_route_counts",
-                            "expert_offsets",
-                        )
-                        backward_names = (
-                            "grad_activation",
-                            "dprob",
-                            "fc1_b",
-                            "fc1_sfb",
-                            "fc2_a",
-                            "fc2_sfa",
-                            "fc2_b",
-                            "fc2_sfb",
-                        )
                         validate_training_forward_outputs(
                             forward_out,
-                            {name: requirements[name] for name in forward_names},
+                            {name: requirements[name] for name in _FORWARD_OUTPUTS},
                             device=device,
                         )
                         validate_training_backward_outputs(
                             backward_out,
-                            {name: requirements[name] for name in backward_names},
-                            device=device,
-                        )
-                        validate_training_forward_state(
-                            fc1_preact=forward_out.fc1_preact,
-                            fc1_a=forward_out.fc1_a,
-                            fc1_sfa=forward_out.fc1_sfa,
-                            valid_route_counts=forward_out.valid_route_counts,
-                            expert_offsets=forward_out.expert_offsets,
-                            requirements={
-                                name: requirements[name]
-                                for name in (
-                                    "fc1_preact",
-                                    "fc1_a",
-                                    "fc1_sfa",
-                                    "valid_route_counts",
-                                    "expert_offsets",
-                                )
-                            },
+                            {name: requirements[name] for name in _BACKWARD_OUTPUTS},
                             device=device,
                         )
                         execution = training_state.views(token_count=token_count)
@@ -1500,7 +1469,7 @@ class MoeEp:
                             raise RuntimeError(training_state.wgrad_unavailable_reason)
                         self._inline_operands = {
                             name: torch.empty_strided(shape, stride, dtype=dtype, device=resolved_device)
-                            for name in ("fc1_b", "fc1_sfb", "fc2_a", "fc2_sfa", "fc2_b", "fc2_sfb")
+                            for name in _BACKWARD_OPERANDS
                             for shape, stride, dtype, _ in (requirements[name],)
                         }
             except BaseException as exc:
@@ -1773,10 +1742,9 @@ class MoeEp:
                         device=device,
                     )
                 shared_names = ("shared_fc1_preact", "shared_fc1_a", "shared_fc1_sfa", "shared_output")
-                forward_names = ("output", "fc1_preact", "fc1_a", "fc1_sfa", "valid_route_counts", "expert_offsets")
                 validate_training_forward_outputs(
                     out,
-                    self._training_requirement_subset(forward_names + shared_names if shared_enabled else forward_names),
+                    self._training_requirement_subset(_FORWARD_OUTPUTS + shared_names if shared_enabled else _FORWARD_OUTPUTS),
                     device=device,
                 )
                 shared_tensors = {f"out.{name}": getattr(out, name) for name in shared_names}
@@ -1792,12 +1760,7 @@ class MoeEp:
                     "topk_idx": topk_idx,
                     "topk_weights": topk_weights,
                     **self._native_weight_tensors(weights),
-                    "out.output": out.output,
-                    "out.fc1_preact": out.fc1_preact,
-                    "out.fc1_a": out.fc1_a,
-                    "out.fc1_sfa": out.fc1_sfa,
-                    "out.valid_route_counts": out.valid_route_counts,
-                    "out.expert_offsets": out.expert_offsets,
+                    **{f"out.{name}": getattr(out, name) for name in _FORWARD_OUTPUTS},
                     **shared_tensors,
                 }
                 from ._megamoe_backend.mxfp8._training_execute import (
@@ -2066,57 +2029,16 @@ class MoeEp:
                 if not isinstance(out, MoeEpTrainingBackwardOutputs) or any(getattr(out, name) is not None for name in self._inline_operands):
                     raise ValueError("inline WGrad expects only grad_activation and dprob")
                 backward_output = replace(out, **self._inline_operands)
-            validate_training_backward_outputs(
-                backward_output,
-                self._training_requirement_subset(
-                    (
-                        "grad_activation",
-                        "dprob",
-                        "fc1_b",
-                        "fc1_sfb",
-                        "fc2_a",
-                        "fc2_sfa",
-                        "fc2_b",
-                        "fc2_sfb",
-                    )
-                ),
-                device=device,
-            )
-            validate_training_forward_state(
-                fc1_preact=fc1_preact,
-                fc1_a=fc1_a,
-                fc1_sfa=fc1_sfa,
-                valid_route_counts=valid_route_counts,
-                expert_offsets=expert_offsets,
-                requirements=self._training_requirement_subset(
-                    (
-                        "fc1_preact",
-                        "fc1_a",
-                        "fc1_sfa",
-                        "valid_route_counts",
-                        "expert_offsets",
-                    )
-                ),
-                device=device,
-            )
+            validate_training_backward_outputs(backward_output, self._training_requirement_subset(_BACKWARD_OUTPUTS), device=device)
+            saved = MoeEpTrainingSavedState(fc1_preact, fc1_a, fc1_sfa, valid_route_counts, expert_offsets)._asdict()
+            validate_training_forward_state(**saved, requirements=self._training_requirement_subset(MoeEpTrainingSavedState._fields), device=device)
             aliases = {
                 **_named_moe_tensors("grad_output", grad_output),
                 "topk_idx": topk_idx,
                 "topk_weights": topk_weights,
                 **self._native_weight_tensors(weights),
-                "fc1_preact": fc1_preact,
-                "fc1_a": fc1_a,
-                "fc1_sfa": fc1_sfa,
-                "valid_route_counts": valid_route_counts,
-                "expert_offsets": expert_offsets,
-                "out.grad_activation": backward_output.grad_activation,
-                "out.dprob": backward_output.dprob,
-                "out.fc1_b": backward_output.fc1_b,
-                "out.fc1_sfb": backward_output.fc1_sfb,
-                "out.fc2_a": backward_output.fc2_a,
-                "out.fc2_sfa": backward_output.fc2_sfa,
-                "out.fc2_b": backward_output.fc2_b,
-                "out.fc2_sfb": backward_output.fc2_sfb,
+                **saved,
+                **{f"out.{name}": getattr(backward_output, name) for name in _BACKWARD_OUTPUTS},
             }
             if combined:
                 layouts = validate_training_wgrad_outputs(execution_state.resolved_config, wgrad_out, device=device)
@@ -2137,11 +2059,7 @@ class MoeEp:
                 topk_idx,
                 topk_weights,
                 weights=weights,
-                fc1_preact=fc1_preact,
-                fc1_a=fc1_a,
-                fc1_sfa=fc1_sfa,
-                valid_route_counts=valid_route_counts,
-                expert_offsets=expert_offsets,
+                **saved,
                 out=backward_output,
                 caller_tensors=aliases,
                 cold_start=cold_start,
@@ -2271,24 +2189,8 @@ class MoeEp:
                 raise RuntimeError(reason or "MoeEp training WGrad is unavailable for this backend")
             if out is None:
                 raise TypeError("out must be a MoeEpTrainingWgradOutputs or MoeEpTrainingDiscreteWgradOutputs")
-            validate_training_wgrad_operands(
-                operands,
-                self._training_requirement_subset(
-                    (
-                        "fc1_a",
-                        "fc1_sfa",
-                        "fc1_b",
-                        "fc1_sfb",
-                        "fc2_a",
-                        "fc2_sfa",
-                        "fc2_b",
-                        "fc2_sfb",
-                        "valid_route_counts",
-                        "expert_offsets",
-                    )
-                ),
-                device=device,
-            )
+            assert self._training_requirements is not None
+            validate_training_wgrad_operands(operands, self._training_requirements, device=device)
             dense_layouts = None
             if isinstance(out, MoeEpTrainingDiscreteWgradOutputs):
                 self._validate_discrete_pointer_lifetime(

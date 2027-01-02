@@ -20,10 +20,11 @@ from ._config import MoeEpConfig, MoeEpFc1WeightLayout, MoeEpModelConfig, _requi
 from ._contracts import first_w4a8_launch, gather_training_preflight, training_preflight
 from ._types import (
     MoeEpNativeWeightStorageMode,
+    MoeEpTrainingSavedState,
     MoeEpW4A8Weights,
     MoeFormat,
 )
-from ._validation import validate_training_non_aliasing
+from ._validation import validate_training_forward_state, validate_training_non_aliasing
 from ._w4a8_checkpoint import CANONICAL, CHECKPOINT_VERSION, NATIVE, convert_fc1, upgrade_legacy
 from ._w4a8_memory import MoeEpW4A8MemoryPlan, MoeEpW4A8MemoryPolicy, describe_memory, resolve_policy
 from .api import MoeEp
@@ -462,6 +463,7 @@ class MoeEpW4A8(torch.nn.Module):
         Backpropagate all outputs together. The shared WGrad destination is
         returned through ordinary parameter edges exactly once. Every EP rank
         must supply the same positive number of batches in the same order.
+        Saved tensor hooks must restore the native layouts and alignments.
         """
         cold = "forward" in self._cold_roles
         if self._device is None or not cold:
@@ -777,6 +779,13 @@ class _W4A8Function(torch.autograd.Function):
                 gradients = torch.empty_like(layer.fc1_weight), torch.empty_like(layer.fc2_weight)
             accumulate = window is not None and (window.accumulate or window.written)
             width = len(saved) // len(grad_outputs)
+            if not layer.recompute_fc1:
+                # Unpack hooks can change storage. Check every batch before the first peer launch.
+                names = MoeEpTrainingSavedState._fields
+                requirements = {name: layer._executor.requirements[name] for name in names}
+                for start in range(0, len(saved), width):
+                    planes = dict(zip(names, saved[start + 2 : start + width], strict=True))
+                    validate_training_forward_state(**planes, requirements=requirements, device=layer._device)
             inputs = []
             for i, dy in enumerate(grad_outputs):
                 idx, probs, *tensors = saved[i * width : (i + 1) * width]

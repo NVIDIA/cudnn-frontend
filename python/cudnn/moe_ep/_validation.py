@@ -140,6 +140,8 @@ def _validate_expert_ids(
     expert_ids = topk_idx.reshape(-1)
     num_experts = config.public_config.model.num_experts
     if config.public_config.validation_mode == "async" and expert_ids.is_cuda:
+        if expert_ids.dtype == torch.int64 and config.public_config.data_path._uses_mxfp8_training_kernel:
+            num_experts = min(num_experts, 1 << 31)  # MXFP8 stages routes as int32.
         torch._assert_async(((expert_ids >= 0) & (expert_ids < num_experts)).all(), "topk_idx contains an invalid global expert ID")
         return
     if expert_ids.numel() > 0 and bool(((expert_ids < 0) | (expert_ids >= num_experts)).any().item()):
@@ -265,8 +267,8 @@ def validate_forward(
             capturing = torch.cuda.is_current_stream_capturing()
     else:
         capturing = False
-    expert_ids_checked = validate_expert_ids and (not capturing or config.public_config.validation_mode == "async")
-    if expert_ids_checked:
+    async_ids = config.public_config.validation_mode == "async"
+    if validate_expert_ids and (async_ids or not capturing):
         _validate_expert_ids(config, topk_idx)
     return _ForwardCall(
         activation=activation,
@@ -276,7 +278,8 @@ def validate_forward(
         topk_weights=topk_weights,
         token_count=token_count,
         device=device,
-        expert_ids_checked=expert_ids_checked,
+        # Only strict eager checks permit synchronous int64 downcast validation.
+        expert_ids_checked=validate_expert_ids and not capturing and not async_ids,
     )
 
 

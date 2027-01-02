@@ -782,7 +782,8 @@ otherwise, and baseline DGrad above I = 3840. The explicit
   activation and routing gradients out of shared symmetric buffers and
   materializes noncontiguous upstream gradients as needed. Gradients reach
   the master weights directly through the MXFP8 WGrad path. Double backward
-  is unsupported.
+  is unsupported. Saved tensor hooks must restore the original strides and
+  alignment of the native forward state.
 - The first eager call prepares collectively if needed. Ranks exchange
   input validation status and microbatch count before the first dispatch.
   Enter `accumulate_gradients()` together on all ranks until both forward

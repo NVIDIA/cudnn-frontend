@@ -168,7 +168,7 @@ def _pointwise_weights_and_reference(x, ids, scores, down, shard, intermediate, 
     return fc1, fc2, terms.sum(1)
 
 
-def _check_bi_format(kind, group=None):
+def _check_bi_format(kind, group=None, *, async_ids=False):
     import cudnn
     from cudnn import MoeEpConfig, MoeEpDataPathConfig, MoeEpModelConfig, MoeEpParallelConfig, MoeFormat
 
@@ -206,6 +206,9 @@ def _check_bi_format(kind, group=None):
     # At EP2 each row uses one expert on each rank. The peer owns a
     # different FC1 projection and FC2 row, and sees different source tokens.
     ids = ((row[:, None] + world * torch.arange(topk, device="cuda")) % experts).int()
+    if async_ids:
+        config = replace(config, validation_mode="async")
+        ids = ids.long()
     scores = torch.tensor([0.73, 0.19] if act_func else [0.5, 0.25], device="cuda").repeat(tokens, 1)
     codes = torch.full_like(row, 3 if weight_format is MoeFormat.NVFP4 else 2)
     scales = 1.0 + (row // 3 + rank) % 2
@@ -277,6 +280,14 @@ def _check_bi_format(kind, group=None):
 def test_moe_ep_bi_formats(kind):
     _require_support(kind)
     _check_bi_format(kind)
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+def test_moe_ep_async_int64_capture():
+    """MXFP8 routing must downcast validated IDs without a host read during capture."""
+    _require_support("mxfp8_e4m3")
+    _check_bi_format("mxfp8_e4m3", async_ids=True)
 
 
 def _ep2_worker(rank, init_file, kind):

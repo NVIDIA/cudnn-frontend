@@ -192,6 +192,18 @@ def test_w4a8_autograd_lifecycle(dtype, monkeypatch):
         with torch.autograd.graph.saved_tensors_hooks(lambda t: t.detach(), lambda t: t):
             hook_output = layer(x, idx, p)
             torch.autograd.grad(hook_output, inputs, dy)
+
+        def unpack(t):
+            if t.dtype == torch.bfloat16:
+                return t.new_empty(t.numel() + 1)[1:].view_as(t).copy_(t)
+            return t
+
+        with torch.autograd.graph.saved_tensors_hooks(lambda t: t.detach(), unpack):
+            unaligned = layer(x, idx, p)
+        with monkeypatch.context() as patch:
+            patch.setattr(layer._executor, "_stage", lambda *a, **kw: pytest.fail("staged an unaligned saved tensor"))
+            with pytest.raises(ValueError, match="fc1_preact must be 128-byte aligned"):
+                torch.autograd.grad(unaligned, inputs, dy)
         graph = torch.cuda.CUDAGraph()
         try:
             with torch.cuda.graph(graph, stream=stream):
