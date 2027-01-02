@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 
 import pytest
@@ -20,6 +20,7 @@ from moe_ep.moe_ep_distributed_workers import (
     _run_forward_output_case,
 )
 from moe_ep.moe_ep_test_support import (
+    _allocate_stateless_training_outputs,
     _moe_ep_config,
     make_distributed_forward_inputs,
 )
@@ -837,6 +838,13 @@ def test_w4a8_first_forward_preflight(torchrun_world, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(layer._executor, "forward", lambda *args, **kwargs: pytest.fail("dispatched before preflight"))
             stream = torch.cuda.Stream() if world.rank == 0 else torch.cuda.current_stream()
+            with torch.cuda.stream(stream), pytest.raises(RuntimeError, match="stream bound"), layer.accumulate_gradients():
+                pytest.fail("entered accumulation on an invalid stream")
+            with (
+                pytest.raises(TypeError if world.rank == 0 else RuntimeError, match="pair of gradient tensors"),
+                layer.accumulate_gradients(out=() if world.rank == 0 else None),
+            ):
+                pytest.fail("accepted invalid gradient buffers")
             with torch.cuda.stream(stream), pytest.raises(RuntimeError, match="stream bound"):
                 layer(x, ids, p)
             with pytest.raises(TypeError if world.rank == 0 else RuntimeError, match="contiguous torch.int32"):
@@ -860,7 +868,49 @@ def test_w4a8_first_forward_preflight(torchrun_world, monkeypatch):
         errors = [None] * world.world_size
         dist.all_gather_object(errors, str(caught.value))
         assert all("staging failed" in error for error in errors), errors
-        assert layer(x, ids, p).shape == x.shape
+        with layer.accumulate_gradients():
+            assert layer(x, ids, p).shape == x.shape
+
+
+def test_w4a8_direct_training_preflight(torchrun_world):
+    """A rejected first call must leave every rank able to retry the same role."""
+    from cudnn import MoeEp, MoeEpConfig, MoeEpModelConfig, MoeEpTrainingBackwardOutputs, MoeEpTrainingWgradOutputs
+
+    world = torchrun_world
+    if not world.supports_w4a8 or world.world_size < 2:
+        pytest.skip("requires multiple W4A8 peers")
+    model = MoeEpModelConfig(num_experts=4 * world.world_size, hidden_size=512, intermediate_size=512, top_k=2)
+    config = MoeEpConfig.for_w4a8_training(model, max_tokens_per_rank=8, ep_group=dist.group.WORLD)
+    device = world.device
+    with MoeEp(config) as op:
+        reqs = op.prepare_training(device=device, enable_inline_wgrad=True)
+        fwd, bwd = _allocate_stateless_training_outputs(reqs, device, op.training_symmetric_buffers())
+        w1 = torch.zeros(4, 1024, 512, device=device)
+        w2 = torch.zeros(4, 512, 512, device=device)
+        weights = op.quantize_weights(w1, w2)
+        x = torch.ones(8, 512, device=device, dtype=torch.bfloat16)
+        ids = torch.arange(16, device=device, dtype=torch.int32).view(8, 2) % model.num_experts
+        p = torch.full((8, 2), 0.5, device=device)
+        for rank in (0, 1):
+            out = replace(fwd, fc1_sfa=fwd.fc1_sfa[:0]) if world.rank == rank else fwd
+            with pytest.raises(ValueError if world.rank == rank else RuntimeError, match="fc1_sfa shape"):
+                op.training_forward(x, ids, p, weights=weights.forward, out=out)
+        op.training_forward(x, ids, p, weights=weights.forward, out=fwd)
+        saved = fwd.saved_state()
+        with pytest.raises(TypeError if world.rank == 0 else RuntimeError, match="saved_state"):
+            op.training_backward(x, ids, p, weights=weights.backward, saved_state=() if world.rank == 0 else saved, out=bwd)
+        dx, dp, _ = op.training_backward(x, ids, p, weights=weights.backward, saved_state=saved, out=bwd)
+        assert dx.count_nonzero() == dp.count_nonzero() == 0
+
+        def inline(dw):
+            out = MoeEpTrainingBackwardOutputs(grad_activation=bwd.grad_activation, dprob=bwd.dprob)
+            return op.training_backward_with_wgrad(x, ids, p, weights=weights.backward, out=out, wgrad_out=dw, **saved._asdict())
+
+        dw = MoeEpTrainingWgradOutputs(torch.empty(4, 512, 1024, device=device), torch.empty_like(w2))
+        with pytest.raises(TypeError if world.rank == 1 else RuntimeError, match="MoeEpTrainingWgradOutputs"):
+            inline(None if world.rank == 1 else dw)
+        inline(dw)
+        assert dw.fc1.count_nonzero() == dw.fc2.count_nonzero() == 0
 
 
 def test_w4a8_training_peer_mapping_failure(torchrun_world, monkeypatch):

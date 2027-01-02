@@ -28,6 +28,7 @@ from ._config import (
 )
 from ._contracts import (
     _TrainingCollectiveError,
+    first_w4a8_launch,
     gather_training_preflight,
     training_collective_device,
     training_peer_preparation,
@@ -294,6 +295,7 @@ class MoeEp:
         self._validated_topk = None
         self._training_state = None
         self._inline_operands = None
+        self._cold_roles: set[str] = set()
         self._training_requirements: (
             Mapping[
                 str,
@@ -1351,7 +1353,10 @@ class MoeEp:
         With W4A8, enable_inline_wgrad reserves reusable private operands for
         training_backward_with_wgrad. Only grad_activation and dprob need
         to be supplied in the backward output bundle. The deferred API
-        continues to accept explicitly owned operands.
+        continues to accept explicitly owned operands. For multi-rank W4A8,
+        warm up each forward and backward entry point eagerly. Ranks exchange
+        validation and staging errors on each attempt until the first peer
+        launch for that entry point. Retry rejected calls on all ranks.
 
         All training work for this instance must execute sequentially on one
         CUDA stream. This contract is documented but not checked at runtime.
@@ -1508,6 +1513,8 @@ class MoeEp:
             self._execution_state = next_execution_state
             self._training_state = training_state
             self._training_requirements = requirements
+            if self.config.data_path.operand_format._is_w4a8 and self.ep_size > 1:
+                self._cold_roles.update(("forward", "backward", "inline backward"))
             return requirements
 
     def _discard_training_backend(self, backend, primary: BaseException) -> None:
@@ -1738,8 +1745,8 @@ class MoeEp:
 
             # The first shared launch closes this scope immediately before publishing
             # the compiled callable. Any earlier local exception joins the same exchange.
-            with contextlib.ExitStack() if cold else contextlib.nullcontext() as cold_start:
-                if cold_start is not None:
+            with contextlib.ExitStack() if cold else first_w4a8_launch(self._training_state, self._cold_roles, "forward") as cold_start:
+                if cold:
                     cold_start.enter_context(training_preflight(execution_state.resolved_config, device=device, stage="prepare shared expert forward"))
                 token_count = validate_training_input(
                     execution_state.resolved_config,
@@ -1870,13 +1877,13 @@ class MoeEp:
         - ``forward_weights``: Required when ``recompute_fc1=True`` to recompute FC1 preactivations.
         """
 
-        if saved_state is not None:
-            if not isinstance(saved_state, MoeEpTrainingSavedState):
-                raise TypeError("saved_state must be a MoeEpTrainingSavedState")
-            if any(v is not None for v in (fc1_preact, fc1_a, fc1_sfa, valid_route_counts, expert_offsets)):
-                raise ValueError("saved_state and individual forward tensors are mutually exclusive")
-            fc1_preact, fc1_a, fc1_sfa, valid_route_counts, expert_offsets = saved_state
-        with self._lifecycle_lock:
+        with self._lifecycle_lock, first_w4a8_launch(self._training_state, self._cold_roles, "backward") as cold_start:
+            if saved_state is not None:
+                if not isinstance(saved_state, MoeEpTrainingSavedState):
+                    raise TypeError("saved_state must be a MoeEpTrainingSavedState")
+                if any(v is not None for v in (fc1_preact, fc1_a, fc1_sfa, valid_route_counts, expert_offsets)):
+                    raise ValueError("saved_state and individual forward tensors are mutually exclusive")
+                fc1_preact, fc1_a, fc1_sfa, valid_route_counts, expert_offsets = saved_state
             self._require_training_prepared()
             assert self._training_state is not None
             if self.config.data_path.compute_format is MoeFormat.NVFP4:
@@ -1926,6 +1933,7 @@ class MoeEp:
                 valid_route_counts=valid_route_counts,
                 expert_offsets=expert_offsets,
                 out=out,
+                cold_start=cold_start,
             )
 
     def compact_training_record(self, record: MoeEpTrainingForwardOutputs) -> MoeEpTrainingForwardOutputs:
@@ -1969,21 +1977,23 @@ class MoeEp:
         grad-activation and dprob views share instance storage.
         """
 
-        return self._training_backward_impl(
-            grad_output,
-            topk_idx,
-            topk_weights,
-            weights=weights,
-            fc1_preact=fc1_preact,
-            fc1_a=fc1_a,
-            fc1_sfa=fc1_sfa,
-            valid_route_counts=valid_route_counts,
-            expert_offsets=expert_offsets,
-            out=out,
-            combined=True,
-            wgrad_out=wgrad_out,
-            accumulate=accumulate,
-        )
+        with self._lifecycle_lock, first_w4a8_launch(self._training_state, self._cold_roles, "inline backward") as cold_start:
+            return self._training_backward_impl(
+                grad_output,
+                topk_idx,
+                topk_weights,
+                weights=weights,
+                fc1_preact=fc1_preact,
+                fc1_a=fc1_a,
+                fc1_sfa=fc1_sfa,
+                valid_route_counts=valid_route_counts,
+                expert_offsets=expert_offsets,
+                out=out,
+                cold_start=cold_start,
+                combined=True,
+                wgrad_out=wgrad_out,
+                accumulate=accumulate,
+            )
 
     def _training_backward_impl(
         self,
@@ -1998,32 +2008,33 @@ class MoeEp:
         valid_route_counts,
         expert_offsets,
         out,
+        cold_start,
         combined=False,
         wgrad_out=None,
         accumulate=False,
     ):
-        with self._lifecycle_lock:
-            self._require_training_prepared()
-            self._require_matching_mxfp8("training_backward_with_wgrad" if combined else "training_backward")
-            assert self._training_state is not None
-            if getattr(self._training_state, "shared_enabled", False):
-                raise NotImplementedError("training backward is unavailable with enable_shared_expert=True")
-            if self.config.data_path.compute_format is MoeFormat.NVFP4:
-                raise NotImplementedError("NVFP4 MoeEp does not support training_backward_with_wgrad; pass dw1 and dw2 to training_backward()")
-            prepared_for_combine = getattr(self._training_state, "combine_prepared", None) is not None
-            inline = combined and self._inline_operands is not None
-            if not isinstance(accumulate, bool) or (accumulate and not inline):
-                raise ValueError("accumulate must be a bool and requires enable_inline_wgrad when true")
-            if combined and not prepared_for_combine and not inline:
-                option = "enable_inline_wgrad" if self.config.data_path.operand_format._is_w4a8 else "enable_combine_wgrad"
-                raise RuntimeError(f"training_backward_with_wgrad requires prepare_training({option}=True)")
-            if not combined and prepared_for_combine:
-                raise RuntimeError("a fused training instance requires training_backward_with_wgrad")
-            execution_state = self._execution_state
-            assert execution_state.backend is not None
-            device = execution_state.backend.device
-            if out is None:
-                raise TypeError("out must be a MoeEpTrainingBackwardOutputs")
+        self._require_training_prepared()
+        self._require_matching_mxfp8("training_backward_with_wgrad" if combined else "training_backward")
+        assert self._training_state is not None
+        if getattr(self._training_state, "shared_enabled", False):
+            raise NotImplementedError("training backward is unavailable with enable_shared_expert=True")
+        if self.config.data_path.compute_format is MoeFormat.NVFP4:
+            raise NotImplementedError("NVFP4 MoeEp does not support training_backward_with_wgrad; pass dw1 and dw2 to training_backward()")
+        prepared_for_combine = getattr(self._training_state, "combine_prepared", None) is not None
+        inline = combined and self._inline_operands is not None
+        if not isinstance(accumulate, bool) or (accumulate and not inline):
+            raise ValueError("accumulate must be a bool and requires enable_inline_wgrad when true")
+        if combined and not prepared_for_combine and not inline:
+            option = "enable_inline_wgrad" if self.config.data_path.operand_format._is_w4a8 else "enable_combine_wgrad"
+            raise RuntimeError(f"training_backward_with_wgrad requires prepare_training({option}=True)")
+        if not combined and prepared_for_combine:
+            raise RuntimeError("a fused training instance requires training_backward_with_wgrad")
+        execution_state = self._execution_state
+        assert execution_state.backend is not None
+        device = execution_state.backend.device
+        if out is None:
+            raise TypeError("out must be a MoeEpTrainingBackwardOutputs")
+        with torch.cuda.device(device):
             token_count = validate_training_input(
                 execution_state.resolved_config,
                 "grad_output",
@@ -2114,33 +2125,33 @@ class MoeEp:
                 launch_training_backward,
             )
 
-            with torch.cuda.device(device):
-                execution = self._training_state.views(
-                    token_count=token_count,
-                )
-                result = launch_training_backward(
-                    self._training_state,
-                    execution,
-                    grad_output,
-                    topk_idx,
-                    topk_weights,
-                    weights=weights,
-                    fc1_preact=fc1_preact,
-                    fc1_a=fc1_a,
-                    fc1_sfa=fc1_sfa,
-                    valid_route_counts=valid_route_counts,
-                    expert_offsets=expert_offsets,
-                    out=backward_output,
-                    caller_tensors=aliases,
-                    **({"wgrad_out": wgrad_out} if prepared_for_combine else {}),
-                )
-                if inline:
-                    from ._megamoe_backend.mxfp8._training_execute import launch_training_wgrad
+            execution = self._training_state.views(
+                token_count=token_count,
+            )
+            result = launch_training_backward(
+                self._training_state,
+                execution,
+                grad_output,
+                topk_idx,
+                topk_weights,
+                weights=weights,
+                fc1_preact=fc1_preact,
+                fc1_a=fc1_a,
+                fc1_sfa=fc1_sfa,
+                valid_route_counts=valid_route_counts,
+                expert_offsets=expert_offsets,
+                out=backward_output,
+                caller_tensors=aliases,
+                cold_start=cold_start,
+                **({"wgrad_out": wgrad_out} if prepared_for_combine else {}),
+            )
+            if inline:
+                from ._megamoe_backend.mxfp8._training_execute import launch_training_wgrad
 
-                    dx, dp, operands = result
-                    launch_training_wgrad(self._training_state, execution, operands, out=wgrad_out, dense_layouts=layouts, accumulate=accumulate)
-                    return dx, dp
-                return result
+                dx, dp, operands = result
+                launch_training_wgrad(self._training_state, execution, operands, out=wgrad_out, dense_layouts=layouts, accumulate=accumulate)
+                return dx, dp
+            return result
 
     def training_wgrad(
         self,
@@ -2337,6 +2348,7 @@ class MoeEp:
             self._validated_topk = None
             self._validated_discrete_pointer_tables.clear()
             self._training_state = None
+            self._cold_roles.clear()
             self._training_requirements = None
             self._inline_operands = None
             self._closed = True

@@ -538,6 +538,11 @@ before the kernel can write to peers. If the group rejects a request or
 weight pack during this preparation, correct the inputs and retry the
 same role on every rank. The retry checks the request across ranks again.
 
+For W4A8, warm up `training_forward`, `training_backward` and
+`training_backward_with_wgrad` separately if you use them. Each exchanges
+local validation and staging errors before its first peer launch. Callers
+must coordinate failures in any separate weight packing calls themselves.
+
 After that role is ready, calls skip these host exchanges. Keep inputs
 valid on every rank and launch in the same order. The retry guarantee
 does not cover failed collectives, cleanup failures or failures after
@@ -780,7 +785,9 @@ otherwise, and baseline DGrad above I = 3840. The explicit
   is unsupported.
 - The first eager call prepares collectively if needed. Ranks exchange
   input validation status and microbatch count before the first dispatch.
-  Later calls validate locally. Keep counts and call order aligned, including
+  Enter `accumulate_gradients()` together on all ranks until both forward
+  and backward have run successfully. Later calls validate locally.
+  Keep counts and call order aligned, including
   across graph replays. A pair of native
   weights stays allocated until `close()`. By default PyTorch version counters,
   storage addresses and parameter identity detect optimizer updates and

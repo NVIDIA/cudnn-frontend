@@ -108,6 +108,26 @@ def training_preflight(config: ResolvedMoeEpConfig, *, device: torch.device | No
     gather_training_preflight(config, device=device, stage=stage, error=error)
 
 
+def first_w4a8_launch(state, cold_roles: set[str], role: str):
+    """Exchange local failures on every attempt until this role is ready."""
+    if role not in cold_roles:
+        return nullcontext()
+    # Autograd workers may have no current CUDA driver context.
+    with torch.cuda.device(state.device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(f"warm up the first EP {role} before graph capture")
+
+    @contextmanager
+    def prepare():
+        with ExitStack() as local:
+            local.enter_context(training_preflight(state.resolved_config, device=state.device, stage=f"first W4A8 {role}"))
+            # The launcher closes the stack immediately before accessing peers.
+            yield local
+        cold_roles.remove(role)
+
+    return prepare()
+
+
 __all__: list[str] = []
 
 

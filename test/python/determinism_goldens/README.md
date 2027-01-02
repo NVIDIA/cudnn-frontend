@@ -3899,10 +3899,14 @@ torchrun --standalone --nproc-per-node=4 -m pytest -m L1 'moe_ep/test_moe_ep_com
 
 ### W4A8 MegaMoE training
 
-On B300 with CuTe DSL 4.8.0, run the L0 cases in
-[`test_moe_ep_w4a8_training.py`](../moe_ep/test_moe_ep_w4a8_training.py)
-and [`test_moe_ep_w4a8_backward.py`](../moe_ep/test_moe_ep_w4a8_backward.py).
-No stored goldens change.
+On NVIDIA B300 with Python 3.12, PyTorch 2.12.1, CUDA 13.0, cuDNN 9.20
+and CuTe DSL 4.8.0, 40 L0 GPU cases passed across shards. No stored
+goldens changed. From `test/python`, the combined selection is
+
+```bash
+CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n0 \
+    -m "L0 and not cpu_only_test" moe_ep/test_moe_ep_w4a8_{training,backward}.py
+```
 
 - Dual quantization checks payload and scale bytes for both matrix
   orientations against a tensor reference. Packing checks include partial tiles.

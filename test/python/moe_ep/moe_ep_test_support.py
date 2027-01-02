@@ -1636,7 +1636,7 @@ def _make_discrete_training_weights(forward, backward):
     )
 
 
-def _allocate_stateless_training_outputs(requirements, device, symmetric_buffers):
+def _allocate_stateless_training_outputs(requirements, device, symmetric_buffers, *, forward_only=False):
     """Bind symmetric final outputs and allocate the remaining contracts."""
 
     from cudnn.moe_ep import (
@@ -1661,6 +1661,8 @@ def _allocate_stateless_training_outputs(requirements, device, symmetric_buffers
         valid_route_counts=allocate("valid_route_counts"),
         expert_offsets=allocate("expert_offsets"),
     )
+    if forward_only:
+        return forward
     backward = MoeEpTrainingBackwardOutputs(
         grad_activation=symmetric_buffers["grad_activation"],
         dprob=symmetric_buffers["dprob"],

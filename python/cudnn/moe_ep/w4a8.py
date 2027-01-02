@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import wraps
 import math
@@ -16,7 +16,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from ._config import MoeEpConfig, MoeEpFc1WeightLayout, MoeEpModelConfig, _required_padded_rows
-from ._contracts import gather_training_preflight, training_preflight
+from ._contracts import first_w4a8_launch, gather_training_preflight, training_preflight
 from ._types import (
     MoeEpNativeWeightStorageMode,
     MoeEpW4A8Weights,
@@ -487,15 +487,9 @@ class MoeEpW4A8(torch.nn.Module):
             return _W4A8Function.apply(self, self.fc1_weight, self.fc2_weight, *inputs)
 
     def _first_launch(self, role):
-        if role not in self._cold_roles:
-            return nullcontext()
-        # An autograd worker may not have a current CUDA driver context yet.
-        with torch.cuda.device(self._device):
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(f"warm up the first EP {role} before graph capture")
-        local = ExitStack()
-        local.enter_context(training_preflight(self._executor.state.resolved_config, device=self._device, stage=f"first W4A8 {role}"))
-        return local
+        if self._closed:
+            raise RuntimeError("MoeEpW4A8 is closed")
+        return first_w4a8_launch(self._executor.state, self._cold_roles, role)
 
     def _prepare_batches(self, batches, is_first_microbatch):
         if is_first_microbatch is not None and not isinstance(is_first_microbatch, bool):
@@ -557,39 +551,22 @@ class MoeEpW4A8(torch.nn.Module):
         to add to initialized external buffers. Both forward and backward must
         run inside this scope. Use ordinary autograd for parameter hooks or grad().
         An in-place reducer runs once after a successful nonempty scope, before
-        publication. It must order its work on the current stream.
+        publication. It must order its work on the current stream. Until both
+        forward and backward are warm, all EP ranks must enter together.
         """
-        if reducer is not None and not callable(reducer):
-            raise TypeError("reducer must be callable")
-        if self._accumulator is not None:
-            raise RuntimeError("nested gradient accumulation is unsupported")
-        if self.config.data_path.fc1_weight_layout is not NATIVE:
-            raise ValueError("fused accumulation requires interleaved FC1 masters")
-        masters = self.fc1_weight, self.fc2_weight
-        if not all(p.requires_grad for p in masters):
-            raise ValueError("fused accumulation requires both trainable weights")
-        if not isinstance(accumulate, bool):
-            raise TypeError("accumulate must be a bool")
-        if out is None:
-            if accumulate:
-                raise ValueError("accumulate=True requires initialized out buffers")
-            if any(p.grad is not None for p in masters):
-                raise RuntimeError("clear existing gradients with zero_grad(set_to_none=True)")
-            buffers = tuple(torch.empty_like(p) for p in masters)
-        else:
-            if not isinstance(out, tuple) or len(out) != 2 or not all(isinstance(t, torch.Tensor) for t in out):
-                raise TypeError("out must be a pair of gradient tensors")
-            for g, p in zip(out, masters):
-                if g.shape != p.shape or g.device != p.device or g.requires_grad or not g.is_contiguous() or g.is_neg() or g.is_conj():
-                    raise ValueError("gradient buffers must be detached, contiguous and match master shapes and device")
-            if out[0].dtype != out[1].dtype or out[0].dtype not in (torch.bfloat16, torch.float32):
-                raise TypeError("gradient buffers require the same BF16 or FP32 dtype")
-            if any(g.data_ptr() % 16 for g in out):
-                raise ValueError("gradient buffers must be 16-byte aligned")
-            validate_training_non_aliasing(dict(fc1=masters[0], fc2=masters[1], grad1=out[0], grad2=out[1]))
-            buffers = out
-        self.prepare()
-        versions = tuple(_MasterVersion.read(p) for p in masters)
+        preflight = nullcontext()
+        if self._cold_roles:
+            if self._device is None:
+                self.prepare()
+            with torch.cuda.device(self._device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("warm up EP forward and backward before graph capture")
+            preflight = training_preflight(self._executor.state.resolved_config, device=self._device, stage="W4A8 accumulation")
+        with preflight:
+            masters = self.fc1_weight, self.fc2_weight
+            buffers = self._gradient_buffers(masters, out, accumulate, reducer)
+            self.prepare()
+            versions = tuple(_MasterVersion.read(p) for p in masters)
         window = _Accumulation(buffers, accumulate)
         self._accumulator = window
         try:
@@ -605,6 +582,35 @@ class MoeEpW4A8(torch.nn.Module):
                     param.grad = grad
         finally:
             self._accumulator = None
+
+    def _gradient_buffers(self, masters, out, accumulate, reducer):
+        if reducer is not None and not callable(reducer):
+            raise TypeError("reducer must be callable")
+        if self._accumulator is not None:
+            raise RuntimeError("nested gradient accumulation is unsupported")
+        if self.config.data_path.fc1_weight_layout is not NATIVE:
+            raise ValueError("fused accumulation requires interleaved FC1 masters")
+        if not all(p.requires_grad for p in masters):
+            raise ValueError("fused accumulation requires both trainable weights")
+        if not isinstance(accumulate, bool):
+            raise TypeError("accumulate must be a bool")
+        if out is None:
+            if accumulate:
+                raise ValueError("accumulate=True requires initialized out buffers")
+            if any(p.grad is not None for p in masters):
+                raise RuntimeError("clear existing gradients with zero_grad(set_to_none=True)")
+            return tuple(torch.empty_like(p) for p in masters)
+        if not isinstance(out, tuple) or len(out) != 2 or not all(isinstance(t, torch.Tensor) for t in out):
+            raise TypeError("out must be a pair of gradient tensors")
+        for g, p in zip(out, masters):
+            if g.shape != p.shape or g.device != p.device or g.requires_grad or not g.is_contiguous() or g.is_neg() or g.is_conj():
+                raise ValueError("gradient buffers must be detached, contiguous and match master shapes and device")
+        if out[0].dtype != out[1].dtype or out[0].dtype not in (torch.bfloat16, torch.float32):
+            raise TypeError("gradient buffers require the same BF16 or FP32 dtype")
+        if any(g.data_ptr() % 16 for g in out):
+            raise ValueError("gradient buffers must be 16-byte aligned")
+        validate_training_non_aliasing(dict(fc1=masters[0], fc2=masters[1], grad1=out[0], grad2=out[1]))
+        return out
 
     def capture_step(self, step: Callable[[], _Result]) -> Callable[[], _Result]:
         """Capture a warmed step on the bound side stream and return a replay callable.
@@ -723,7 +729,6 @@ class _W4A8Function(torch.autograd.Function):
             x, ids, probs = inputs[offset : offset + 3]
             with layer._first_launch("forward") as local:
                 y, state = layer._executor.forward(x, ids, probs, layer._weights.forward, cold_start=local)
-            layer._cold_roles.discard("forward")
             saved.extend((ids, probs, *state))
             # Subsequent collectives reuse the plan's output storage.
             outputs.append(y.clone())
@@ -738,9 +743,7 @@ class _W4A8Function(torch.autograd.Function):
     def backward(ctx, *grad_outputs):
         layer = ctx.layer
         with layer._first_launch("backward") as local:
-            result = _W4A8Function._backward(ctx, grad_outputs, local)
-        layer._cold_roles.discard("backward")
-        return result
+            return _W4A8Function._backward(ctx, grad_outputs, local)
 
     @staticmethod
     def _backward(ctx, grad_outputs, local):

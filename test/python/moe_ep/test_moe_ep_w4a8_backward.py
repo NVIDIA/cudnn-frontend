@@ -28,7 +28,6 @@ from cudnn import (
     MoeEpParallelConfig,
     MoeEpTrainingBackwardOutputs,
     MoeEpTrainingDiscreteWgradOutputs,
-    MoeEpTrainingForwardOutputs,
     MoeEpTrainingWgradOutputs,
     MoeEpTuningConfig,
     MoeEpWgradLayout,
@@ -36,7 +35,7 @@ from cudnn import (
     pack_backward_weights,
     pack_forward_weights,
 )
-from moe_ep.moe_ep_test_support import _make_w4a8_weight_staging, _mxfp8_test_device, quantize_mxfp4, quantize_mxfp8
+from moe_ep.moe_ep_test_support import _allocate_stateless_training_outputs, _make_w4a8_weight_staging, _mxfp8_test_device, quantize_mxfp4, quantize_mxfp8
 
 
 def _require_blackwell() -> torch.device:
@@ -142,17 +141,6 @@ def _cos_and_rel(actual: torch.Tensor, expected: torch.Tensor) -> tuple[float, f
     return cos, rel
 
 
-def _alloc_req_buffers(reqs, names, device, sym_bufs):
-    out = {}
-    for name in names:
-        if name in sym_bufs:
-            out[name] = sym_bufs[name]
-            continue
-        shape, stride, dtype, _align = reqs[name]
-        out[name] = torch.empty_strided(shape, stride, dtype=dtype, device=device)
-    return out
-
-
 def _quantized_weights(e, h, i, device):
     w1 = torch.randn((e, h, 2 * i), device=device) * 0.25
     w2 = torch.randn((e, i, h), device=device) * 0.25
@@ -166,16 +154,6 @@ def _packed_weights(e, h, i, device):
     fwd, bwd = _quantized_weights(e, h, i, device)
     fwd_staging, bwd_staging = _make_w4a8_weight_staging(e, h, i, device)
     return pack_forward_weights(fwd, out=fwd_staging), pack_backward_weights(bwd, out=bwd_staging)
-
-
-def _forward_outputs(op, reqs, device):
-    names = ("output", "fc1_preact", "fc1_a", "fc1_sfa", "valid_route_counts", "expert_offsets")
-    return MoeEpTrainingForwardOutputs(**_alloc_req_buffers(reqs, names, device, op.training_symmetric_buffers()))
-
-
-def _backward_outputs(op, reqs, device):
-    names = ("grad_activation", "dprob", "fc1_b", "fc1_sfb", "fc2_a", "fc2_sfa", "fc2_b", "fc2_sfb")
-    return MoeEpTrainingBackwardOutputs(**_alloc_req_buffers(reqs, names, device, op.training_symmetric_buffers()))
 
 
 @pytest.mark.cpu_only_test
@@ -312,8 +290,7 @@ def test_w4a8_moe_ep_training_end_to_end_ep1(combine_format, dgrad_optimization,
         x_q = quantize_mxfp8(torch.randn((t_actual, h), device=device, dtype=torch.float32) * 0.5)
         dy_q = quantize_mxfp8(torch.randn((t_actual, h), device=device, dtype=torch.float32) * 0.5)
 
-        fwd_out = _forward_outputs(op, reqs, device)
-        bwd_out = _backward_outputs(op, reqs, device)
+        fwd_out, bwd_out = _allocate_stateless_training_outputs(reqs, device, op.training_symmetric_buffers())
         dw1 = torch.empty((e, h, 2 * i), dtype=torch.bfloat16, device=device)
         dw2 = torch.empty((e, i, h), dtype=torch.bfloat16, device=device)
         wgrad_out = MoeEpTrainingWgradOutputs(fc1=dw1, fc2=dw2)
@@ -408,8 +385,7 @@ def test_w4a8_cuda_graph_capture_replay_discrete_weights_and_compile_cache():
         topk_idx = torch.argsort(torch.rand((t_run, e), device=device), dim=-1)[:, :k].to(torch.int32).contiguous()
         topk_weights = F.softmax(torch.randn((t_run, k), device=device, dtype=torch.float32), dim=-1).contiguous()
 
-        fwd_out = _forward_outputs(op, reqs, device)
-        bwd_out = _backward_outputs(op, reqs, device)
+        fwd_out, bwd_out = _allocate_stateless_training_outputs(reqs, device, op.training_symmetric_buffers())
         # Test WEIGHT_ROW_MAJOR transposed gradient layout + float32 accumulation
         dw1_backing = torch.zeros((e, 2 * i, h), dtype=torch.float32, device=device)
         dw2_backing = torch.zeros((e, h, i), dtype=torch.float32, device=device)
@@ -539,15 +515,14 @@ def test_w4a8_moe_ep_forward_phase_interleave_parity_and_graph(combine_format):
 
     with MoeEp(make_config("static")) as op_ref:
         reqs_ref = op_ref.prepare_training(device=device)
-        fwd_out_ref = _forward_outputs(op_ref, reqs_ref, device)
+        fwd_out_ref = _allocate_stateless_training_outputs(reqs_ref, device, op_ref.training_symmetric_buffers(), forward_only=True)
         op_ref.training_forward(x_q, topk_idx, topk_weights, weights=native_fwd, out=fwd_out_ref)
         torch.cuda.synchronize(device)
         y_static = fwd_out_ref.output[:t_run].clone()
 
     with MoeEp(make_config("phase_interleave")) as op:
         reqs = op.prepare_training(device=device)
-        fwd_out = _forward_outputs(op, reqs, device)
-        bwd_out = _backward_outputs(op, reqs, device)
+        fwd_out, bwd_out = _allocate_stateless_training_outputs(reqs, device, op.training_symmetric_buffers())
 
         op.training_forward(x_q, topk_idx, topk_weights, weights=native_fwd, out=fwd_out)
         torch.cuda.synchronize(device)
@@ -709,8 +684,7 @@ def test_w4a8_inline_wgrad_saved_state_and_cold_expert_contracts():
     with MoeEp(config) as op_deferred, MoeEp(config) as op_inline:
         reqs = op_deferred.prepare_training(device=device)
         weights = op_deferred.quantize_weights(w1_master, w2_master)
-        fwd_d = _forward_outputs(op_deferred, reqs, device)
-        bwd_d = _backward_outputs(op_deferred, reqs, device)
+        fwd_d, bwd_d = _allocate_stateless_training_outputs(reqs, device, op_deferred.training_symmetric_buffers())
         dw_d = MoeEpTrainingWgradOutputs(
             torch.full((e, h, 2 * i), float("nan"), dtype=torch.float32, device=device), torch.full((e, i, h), float("nan"), dtype=torch.float32, device=device)
         )
@@ -723,7 +697,7 @@ def test_w4a8_inline_wgrad_saved_state_and_cold_expert_contracts():
 
         reqs_i = op_inline.prepare_training(device=device, enable_inline_wgrad=True)
         sym_i = op_inline.training_symmetric_buffers()
-        fwd_i = _forward_outputs(op_inline, reqs_i, device)
+        fwd_i = _allocate_stateless_training_outputs(reqs_i, device, sym_i, forward_only=True)
         bwd_i = MoeEpTrainingBackwardOutputs(grad_activation=sym_i["grad_activation"], dprob=sym_i["dprob"])
         dw_i = MoeEpTrainingWgradOutputs(torch.full_like(dw_d.fc1, float("nan")), torch.full_like(dw_d.fc2, float("nan")))
 

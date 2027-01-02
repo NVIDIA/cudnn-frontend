@@ -289,7 +289,7 @@ class Nvfp4Training:
             dim: (torch.empty((TILE, dim // 2), dtype=torch.uint8, device=device), torch.empty((TILE, dim // 16), dtype=torch.float8_e4m3fn, device=device))
             for dim in (h, 2 * i)
         }
-        from ._nvfp4_schedule import acquire_non_pool_stream, release_non_pool_stream
+        from ._route_conditions import acquire_non_pool_stream, release_non_pool_stream
 
         self._weight_raw_stream, self.weight_stream = acquire_non_pool_stream(device)
         self._release_weight_stream = finalize(self, release_non_pool_stream, device, self._weight_raw_stream)
@@ -319,7 +319,8 @@ class Nvfp4Training:
 
         # Process full windows and the final live tail with device-side
         # loop bounds. Both the graph size and the window scratch are bounded.
-        from ._nvfp4_schedule import WindowRoutes, RouteConditions, WindowBindings
+        from ._nvfp4_schedule import WindowRoutes, WindowBindings
+        from ._route_conditions import RouteConditions
 
         self.conditions = RouteConditions(device)
         from ._nvfp4_batch import BackwardWindow
