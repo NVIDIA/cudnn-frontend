@@ -170,15 +170,51 @@ def _stage_tile_cp_async(
 
 
 @cute.jit
-def _copy_sf_row(sSF, base_ptr, tile_stride, row_base, live_rows, idx, *, k_blocks: cutlass.Constexpr[int], k_pad: cutlass.Constexpr[int]):
-    r = idx // k_pad
-    blk = idx % k_pad
+def _sf_row_byte_off(row, word, *, k_words: cutlass.Constexpr[int]):
+    # At k_words == 4 (384 < D <= 512), a 1-bit XOR swizzle avoids 4-word-stride
+    # SMEM bank conflicts on 16-row scale loads and linear stores with zero padding.
+    if cutlass.const_expr(k_words == 4):
+        swiz = word ^ ((row >> 3) & 1)
+        return (row * k_words + swiz) * 4
+    return (row * k_words + word) * 4
+
+
+@cute.jit
+def _copy_sf_row(
+    sSF,
+    base_ptr,
+    tile_stride,
+    row_base,
+    live_rows,
+    idx,
+    *,
+    k_blocks: cutlass.Constexpr[int],
+    k_words: cutlass.Constexpr[int],
+):
+    r = idx // k_words
+    w = idx % k_words
+    blk0 = w * 4
     row_abs = row_base + r
-    val = cutlass.Uint8(127)
-    if (row_abs < live_rows) & (blk < k_blocks):
-        off = cutlass.Int64(row_abs // 128) * tile_stride + sf_atom_offset(row_abs % 128, blk)
-        val = (base_ptr + off).load().bitcast(cutlass.Uint8)
-    sSF[idx] = val
+    dst = Pointer(sSF.data_ptr() + _sf_row_byte_off(r, w, k_words=k_words), dtype=cutlass.Uint32)
+    val = cutlass.Uint32(0x7F7F7F7F)
+    if row_abs < live_rows:
+        if cutlass.const_expr(k_blocks % 4 == 0):
+            off = cutlass.Int64(row_abs // 128) * tile_stride + sf_atom_offset(row_abs % 128, blk0)
+            val = Pointer(base_ptr + off, dtype=cutlass.Uint32).load()
+        else:
+            if blk0 + 3 < k_blocks:
+                off = cutlass.Int64(row_abs // 128) * tile_stride + sf_atom_offset(row_abs % 128, blk0)
+                val = Pointer(base_ptr + off, dtype=cutlass.Uint32).load()
+            else:
+                packed = cutlass.Uint32(0)
+                for j in cutlass.range_constexpr(4):
+                    bval = cutlass.Uint32(127)
+                    if blk0 + j < k_blocks:
+                        off = cutlass.Int64(row_abs // 128) * tile_stride + sf_atom_offset(row_abs % 128, blk0 + j)
+                        bval = cutlass.Uint32((base_ptr + off).load().bitcast(cutlass.Uint8))
+                    packed = packed | (bval << (j * 8))
+                val = packed
+    dst.store(val)
 
 
 @cute.jit
@@ -196,7 +232,8 @@ def _stage_sf_row_smem(
     num_threads: cutlass.Constexpr[int],
     tid,
 ):
-    total = cutlass.const_expr(rows * k_pad)
+    k_words = cutlass.const_expr(k_pad // 4)
+    total = cutlass.const_expr(rows * k_words)
     iters = cutlass.const_expr(_ceil_div(total, num_threads))
     base_ptr = sf.iterator.raw_ptr() + cutlass.Int64(batch) * sf.stride[0] + cutlass.Int64(head) * sf.stride[1]
     tile_stride = sf.stride[2]
@@ -204,15 +241,24 @@ def _stage_sf_row_smem(
         idx = it * num_threads + tid
         if cutlass.const_expr(total % num_threads != 0):
             if idx < total:
-                _copy_sf_row(sSF, base_ptr, tile_stride, row_base, live_rows, idx, k_blocks=k_blocks, k_pad=k_pad)
+                _copy_sf_row(sSF, base_ptr, tile_stride, row_base, live_rows, idx, k_blocks=k_blocks, k_words=k_words)
         else:
-            _copy_sf_row(sSF, base_ptr, tile_stride, row_base, live_rows, idx, k_blocks=k_blocks, k_pad=k_pad)
+            _copy_sf_row(sSF, base_ptr, tile_stride, row_base, live_rows, idx, k_blocks=k_blocks, k_words=k_words)
 
 
 @cute.jit
 def _copy_sf_col(sSF, base_ptr, dtile_stride, row_tile_stride, row_base, live_rows, idx, *, d_smem: cutlass.Constexpr[int], d_actual: cutlass.Constexpr[int]):
     k32 = idx // d_smem
-    col = idx % d_smem
+    lin = idx % d_smem
+    if cutlass.const_expr(d_smem % 128 == 0):
+        # Remap within each 128-col F8_128x4 atom so adjacent lanes read consecutive
+        # 4-byte quarters (128 B = 4 sectors per warp instead of 512 B = 16 sectors)
+        # while storing to conflict-free SMEM banks.
+        atom = lin // 128
+        in_atom = lin % 128
+        col = atom * 128 + (in_atom % 4) * 32 + (in_atom // 4)
+    else:
+        col = lin
     row_abs = row_base + k32 * 32
     val = cutlass.Uint8(127)
     if (row_abs < live_rows) & (col < d_actual):
@@ -270,6 +316,7 @@ def _score_smem_mx(
 ):
     n_frags = cutlass.const_expr(n_w // 8)
     k_steps = cutlass.const_expr(_ceil_div(d_actual, 32))
+    k_groups = cutlass.const_expr(k_pad // 4)
     accum = cutlass.Array(cutlass.Float32, n_frags * 4, alignment=16)
     for i in cutlass.range_constexpr(n_frags * 4):
         accum[i] = cutlass.Float32(0.0)
@@ -280,46 +327,109 @@ def _score_smem_mx(
     if cutlass.const_expr(n_w >= 16):
         b_row_off = (lane // 16) * 8 + (lane % 8)
         b_col_off = ((lane // 8) % 2) * 16
-        for kc in cutlass.range_constexpr(k_steps):
-            a_ptr = _smem_ptr(sA, tile_m, chunk, a_row, kc * 32 + a_col_off)
-            av = nvvm.ldmatrix(a_ptr, 4, nvvm.MMALayout.ROW)
-            sa = cutlass.Int32(sSFA[sa_row * k_pad + kc])
+        for kg in cutlass.range_constexpr(k_groups):
+            sa_w = Pointer(sSFA.data_ptr() + _sf_row_byte_off(sa_row, kg, k_words=k_groups), dtype=cutlass.Uint32).load().bitcast(cutlass.Int32)
+            sb0_w = cutlass.Array(cutlass.Int32, n_frags // 2, alignment=4)
+            sb1_w = cutlass.Array(cutlass.Int32, n_frags // 2, alignment=4)
             for np in cutlass.range_constexpr(n_frags // 2):
-                b_row = wc * n_w + np * 16 + b_row_off
-                b_ptr = _smem_ptr(sB, tile_n, chunk, b_row, kc * 32 + b_col_off)
-                bv = nvvm.ldmatrix(b_ptr, 4, nvvm.MMALayout.ROW)
-                sb0 = cutlass.Int32(sSFB[(sb_row_base + (np * 2) * 8) * k_pad + kc])
-                sb1 = cutlass.Int32(sSFB[(sb_row_base + (np * 2 + 1) * 8) * k_pad + kc])
-                off0 = (np * 2) * 4
-                off1 = off0 + 4
-                v0 = mma_m16n8k32_mxf8_f32(
-                    av[0], av[1], av[2], av[3], bv[0], bv[1], accum[off0 + 0], accum[off0 + 1], accum[off0 + 2], accum[off0 + 3], sa, sb0, 0, 0, FP8
+                sb0_w[np] = (
+                    Pointer(sSFB.data_ptr() + _sf_row_byte_off(sb_row_base + (np * 2) * 8, kg, k_words=k_groups), dtype=cutlass.Uint32)
+                    .load()
+                    .bitcast(cutlass.Int32)
                 )
-                for i in cutlass.range_constexpr(4):
-                    accum[off0 + i] = v0[i]
-                v1 = mma_m16n8k32_mxf8_f32(
-                    av[0], av[1], av[2], av[3], bv[2], bv[3], accum[off1 + 0], accum[off1 + 1], accum[off1 + 2], accum[off1 + 3], sa, sb1, 0, 0, FP8
+                sb1_w[np] = (
+                    Pointer(sSFB.data_ptr() + _sf_row_byte_off(sb_row_base + (np * 2 + 1) * 8, kg, k_words=k_groups), dtype=cutlass.Uint32)
+                    .load()
+                    .bitcast(cutlass.Int32)
                 )
-                for i in cutlass.range_constexpr(4):
-                    accum[off1 + i] = v1[i]
+            for sub in cutlass.range_constexpr(4):
+                kc = cutlass.const_expr(kg * 4 + sub)
+                if cutlass.const_expr(kc < k_steps):
+                    a_ptr = _smem_ptr(sA, tile_m, chunk, a_row, kc * 32 + a_col_off)
+                    av = nvvm.ldmatrix(a_ptr, 4, nvvm.MMALayout.ROW)
+                    for np in cutlass.range_constexpr(n_frags // 2):
+                        b_row = wc * n_w + np * 16 + b_row_off
+                        b_ptr = _smem_ptr(sB, tile_n, chunk, b_row, kc * 32 + b_col_off)
+                        bv = nvvm.ldmatrix(b_ptr, 4, nvvm.MMALayout.ROW)
+                        off0 = (np * 2) * 4
+                        off1 = off0 + 4
+                        v0 = mma_m16n8k32_mxf8_f32(
+                            av[0],
+                            av[1],
+                            av[2],
+                            av[3],
+                            bv[0],
+                            bv[1],
+                            accum[off0 + 0],
+                            accum[off0 + 1],
+                            accum[off0 + 2],
+                            accum[off0 + 3],
+                            sa_w,
+                            sb0_w[np],
+                            sub,
+                            sub,
+                            FP8,
+                        )
+                        for i in cutlass.range_constexpr(4):
+                            accum[off0 + i] = v0[i]
+                        v1 = mma_m16n8k32_mxf8_f32(
+                            av[0],
+                            av[1],
+                            av[2],
+                            av[3],
+                            bv[2],
+                            bv[3],
+                            accum[off1 + 0],
+                            accum[off1 + 1],
+                            accum[off1 + 2],
+                            accum[off1 + 3],
+                            sa_w,
+                            sb1_w[np],
+                            sub,
+                            sub,
+                            FP8,
+                        )
+                        for i in cutlass.range_constexpr(4):
+                            accum[off1 + i] = v1[i]
     else:
         b_row_off = lane % 8
         b_col_off = ((lane // 8) % 2) * 16
-        for kc in cutlass.range_constexpr(k_steps):
-            a_ptr = _smem_ptr(sA, tile_m, chunk, a_row, kc * 32 + a_col_off)
-            av = nvvm.ldmatrix(a_ptr, 4, nvvm.MMALayout.ROW)
-            sa = cutlass.Int32(sSFA[sa_row * k_pad + kc])
+        for kg in cutlass.range_constexpr(k_groups):
+            sa_w = Pointer(sSFA.data_ptr() + _sf_row_byte_off(sa_row, kg, k_words=k_groups), dtype=cutlass.Uint32).load().bitcast(cutlass.Int32)
+            sb_w = cutlass.Array(cutlass.Int32, n_frags, alignment=4)
             for nf in cutlass.range_constexpr(n_frags):
-                b_row = wc * n_w + nf * 8 + b_row_off
-                b_ptr = _smem_ptr(sB, tile_n, chunk, b_row, kc * 32 + b_col_off)
-                bv = nvvm.ldmatrix(b_ptr, 2, nvvm.MMALayout.ROW)
-                sb = cutlass.Int32(sSFB[(sb_row_base + nf * 8) * k_pad + kc])
-                off = nf * 4
-                v = mma_m16n8k32_mxf8_f32(
-                    av[0], av[1], av[2], av[3], bv[0], bv[1], accum[off + 0], accum[off + 1], accum[off + 2], accum[off + 3], sa, sb, 0, 0, FP8
+                sb_w[nf] = (
+                    Pointer(sSFB.data_ptr() + _sf_row_byte_off(sb_row_base + nf * 8, kg, k_words=k_groups), dtype=cutlass.Uint32).load().bitcast(cutlass.Int32)
                 )
-                for i in cutlass.range_constexpr(4):
-                    accum[off + i] = v[i]
+            for sub in cutlass.range_constexpr(4):
+                kc = cutlass.const_expr(kg * 4 + sub)
+                if cutlass.const_expr(kc < k_steps):
+                    a_ptr = _smem_ptr(sA, tile_m, chunk, a_row, kc * 32 + a_col_off)
+                    av = nvvm.ldmatrix(a_ptr, 4, nvvm.MMALayout.ROW)
+                    for nf in cutlass.range_constexpr(n_frags):
+                        b_row = wc * n_w + nf * 8 + b_row_off
+                        b_ptr = _smem_ptr(sB, tile_n, chunk, b_row, kc * 32 + b_col_off)
+                        bv = nvvm.ldmatrix(b_ptr, 2, nvvm.MMALayout.ROW)
+                        off = nf * 4
+                        v = mma_m16n8k32_mxf8_f32(
+                            av[0],
+                            av[1],
+                            av[2],
+                            av[3],
+                            bv[0],
+                            bv[1],
+                            accum[off + 0],
+                            accum[off + 1],
+                            accum[off + 2],
+                            accum[off + 3],
+                            sa_w,
+                            sb_w[nf],
+                            sub,
+                            sub,
+                            FP8,
+                        )
+                        for i in cutlass.range_constexpr(4):
+                            accum[off + i] = v[i]
     return accum
 
 
@@ -358,8 +468,16 @@ def _grad_smem_mx(
             b_col = wc * c_slice + dp * 16
             b_ptr = _smem_ptr(sB, tile_n, chunk_b, b_row, b_col)
             bv = nvvm.ldmatrix(b_ptr, 4, nvvm.MMALayout.COL, shape=nvvm.LoadShape.M16N16, src_format=nvvm.LoadSrcFormat.B8)
-            sb0 = cutlass.Int32(sSFB[k32 * d_smem + b_col + (lane // 4)])
-            sb1 = cutlass.Int32(sSFB[k32 * d_smem + b_col + 8 + (lane // 4)])
+            if cutlass.const_expr(d_smem % 128 == 0):
+                atom = b_col // 128
+                c0_in = (b_col % 32) + (lane // 4)
+                c1_in = c0_in + 8
+                qtr = (b_col % 128) // 32
+                sb0 = cutlass.Int32(sSFB[k32 * d_smem + atom * 128 + c0_in * 4 + qtr])
+                sb1 = cutlass.Int32(sSFB[k32 * d_smem + atom * 128 + c1_in * 4 + qtr])
+            else:
+                sb0 = cutlass.Int32(sSFB[k32 * d_smem + b_col + (lane // 4)])
+                sb1 = cutlass.Int32(sSFB[k32 * d_smem + b_col + 8 + (lane // 4)])
             off0 = (dp * 2) * 4
             off1 = off0 + 4
             v0 = mma_m16n8k32_mxf8_f32(
